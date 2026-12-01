@@ -46,12 +46,17 @@ class Api {
     await prefs.setString('token', token!);
     await prefs.setString('role', role!);
     await prefs.setString('name', name ?? '');
+    await prefs.setString('user_type', '${r['userType'] ?? role}');
   }
+
+  /// the user type the server (or the ERP) returned at login
+  String get userType => prefs.getString('user_type') ?? role ?? '';
 
   Future<void> logout() async {
     token = null; role = null;
     await prefs.remove('token');
     await prefs.remove('role');
+    await prefs.remove('user_type');
   }
 
   Future<dynamic> _send(String method, String path, [Object? body]) async {

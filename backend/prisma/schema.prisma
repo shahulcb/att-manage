@@ -53,15 +53,6 @@ model Settings {
   leaveQuotaSick      Float   @default(12)
   leaveQuotaOther     Float   @default(0)     // 0 = not allowed when quota is on
   leaveYearStartMonth Int     @default(1)     // 1 = Jan..12 = Dec
-
-  // ---- ERP: login (users sign in with their ERP credentials) ----
-  erpLoginUrl       String @default("")
-  erpUserField      String @default("username")  // body field name for the username
-  erpPassField      String @default("password")  // body field name for the password
-  erpUserPath       String @default("")          // where the user object is in the login response ("" = root)
-  erpLoginMap       String @default("{\"externalId\":\"id\",\"name\":\"name\",\"email\":\"email\",\"role\":\"role\",\"department\":\"department\",\"active\":\"active\"}")
-  erpOwnerRoles     String @default("admin,owner") // ERP role values that become the Owner here
-  erpLoginHeaders   String @default("{}")          // extra static headers, JSON (e.g. tenant id)
 }
 
 model Employee {
@@ -70,6 +61,8 @@ model Employee {
   name        String
   email       String   @default("")
   phone       String   @default("")
+  employeeCode String  @default("")     // ERP employee code
+  userType    String   @default("")     // user type as sent by the ERP
   department  String   @default("")
   active      Boolean  @default(true)
   faceStatus  String   @default("NONE") // NONE | PENDING | REGISTERED
@@ -163,4 +156,14 @@ model LeaveRequest {
   decidedAt  DateTime?
   @@index([employeeId])
   @@index([status])
+}
+
+// One row per ERP sign-in. The ERP token is stored encrypted and never sent to the phone.
+model ErpSession {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  externalId String
+  isOwner    Boolean
+  token      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
 }

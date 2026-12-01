@@ -16,6 +16,10 @@ services:
         sync: false
       - key: JWT_SECRET      # generated once by Render (random)
         generateValue: true
+      - key: ERP_BASE_URL    # main ERP, e.g. https://erp.example.com (empty = local accounts)
+        sync: false
+      - key: ERP_API_KEY     # secret from the ERP team
+        sync: false
       - key: OWNER_USERNAME
         value: owner
       - key: OWNER_PASSWORD  # strong password (10+ chars) for the local break-glass owner

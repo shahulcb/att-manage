@@ -281,23 +281,108 @@ async function call(method: string, path: string, body?: any, token?: string) {
   // absent marking for today: everyone without a record (asha + ravi punched, meena on leave) -> 9
   assert.equal(await markAbsentees(), 9);
 
-  // ---- optional company ERP: only for unknown usernames, only when an address is configured ----
-  const http = await import('node:http');
-  const erp = http.createServer((rq, rs) => {
-    let b = ''; rq.on('data', d => (b += d));
-    rq.on('end', () => {
-      if (JSON.parse(b || '{}').password === 'erp-pass') { rs.setHeader('content-type', 'application/json'); rs.end(JSON.stringify({ user: { id: 'X9', name: 'Zed Erp', role: 'employee', department: 'Ops', active: true } })); }
-      else { rs.statusCode = 401; rs.end('{}'); }
-    });
-  }).listen(0);
-  const erpUrl = `http://localhost:${(erp.address() as any).port}/login`;
-  assert.equal((await call('POST', '/auth/login', { identifier: 'zed', password: 'erp-pass' })).json.code, 'BAD_CREDENTIALS', 'no ERP configured: unknown user refused');
-  assert.equal((await call('PUT', '/owner/settings', { erpLoginUrl: erpUrl, erpUserPath: 'user', erpOwnerRoles: 'admin' }, ot)).status, 200);
-  const zed = await call('POST', '/auth/login', { identifier: 'zed', password: 'erp-pass' });
-  assert.equal(zed.status, 200); assert.equal(zed.json.name, 'Zed Erp');
-  assert.equal((await call('POST', '/auth/login', { identifier: 'zed', password: 'nope' })).json.code, 'BAD_CREDENTIALS');
-  assert.equal((await call('POST', '/auth/login', { identifier: 'asha', password: 'wrong' })).json.code, 'BAD_CREDENTIALS', 'local users never fall through to the ERP');
-  erp.close(); await call('PUT', '/owner/settings', { erpLoginUrl: '' }, ot);
+  // ---- nightly absent job follows the ORGANISATION timezone (test org tz = Asia/Kolkata) ----
+  {
+    const { nightlyAbsentCheck } = await import('./punch');
+    const emp2 = await prisma.employee.create({ data: { externalId: 'NIGHT1', name: 'Night Test' } });
+    const lateNight = new Date('2031-03-04T18:26:00Z'); // 23:56 on 4 Mar 2031 in Kolkata, but 18:26 UTC
+    assert.equal(await nightlyAbsentCheck(new Date('2031-03-04T12:00:00Z')), 0, '17:30 in Kolkata: too early, nothing happens');
+    assert.ok((await nightlyAbsentCheck(lateNight)) >= 1, '23:56 in Kolkata: marks the day');
+    const row = await prisma.attendance.findUnique({ where: { employeeId_date: { employeeId: emp2.id, date: '2031-03-04' } } });
+    assert.equal(row?.status, 'ABSENT', 'absent is written for the local date, not the UTC date');
+    assert.equal(await nightlyAbsentCheck(lateNight), 0, 'running again changes nothing');
+    await prisma.employee.update({ where: { id: emp2.id }, data: { active: false } });
+  }
+
+  // ---- main ERP login + token validation (stand-in that follows the ERP's published API) ----
+  {
+    const http = await import('node:http');
+    const { forgetValidations } = await import('./erpSession');
+    const people: Record<string, any> = {
+      'emp-9': { id: '1042', user_type: 'staff', name: 'Zed Staff', active: true, employee_code: 'EMP-9', email: null, phone: '900' },
+      boss: { id: '1', user_type: 'admin', name: 'Erp Admin', active: true, employee_code: null, email: 'a@x.com', phone: null },
+      mgr: { id: '7', user_type: 'manager', name: 'Erp Manager', active: true, employee_code: 'M7', email: null, phone: null },
+      gone: { id: '8', user_type: 'staff', name: 'Gone', active: false, employee_code: null, email: null, phone: null },
+    };
+    const tokens = new Map<string, any>();
+    let mode = 'ok', validateCalls = 0, n = 0;
+    const erp = http.createServer((rq, rs) => {
+      let body = ''; rq.on('data', d => (body += d));
+      rq.on('end', () => {
+        const send = (status: number, json: any, headers: any = {}) => { rs.writeHead(status, { 'content-type': 'application/json', ...headers }); rs.end(JSON.stringify(json)); };
+        if (rq.headers['x-api-key'] !== 'test-key') return send(401, { error: 'invalid_api_key' });
+        if (mode === 'down') return send(503, { error: 'service_unavailable' });
+        if (mode === 'ip') return send(403, { error: 'ip_not_allowed' });
+        if (rq.method === 'POST' && rq.url === '/api/external/v1/auth/login') {
+          const { username, password } = JSON.parse(body);
+          if (username === 'locked') return send(429, { success: false, retryAfter: 900 }, { 'retry-after': '900' });
+          const u = people[username];
+          if (!u || password !== 'erp-pass') return send(401, { error: 'invalid_credentials' });
+          if (!u.active) return send(200, { user: u });
+          const token = `erp-token-${++n}`; tokens.set(token, u);
+          return send(200, { user: u, token, expires_in: 3600 });
+        }
+        if (rq.method === 'GET' && rq.url === '/api/external/v1/auth/validate') {
+          validateCalls++;
+          const u = tokens.get(String(rq.headers.authorization).replace('Bearer ', ''));
+          return u ? send(200, { valid: true, user: { id: u.id, user_type: u.user_type, active: true } }) : send(401, { valid: false });
+        }
+        send(404, {});
+      });
+    }).listen(0);
+    const login = (identifier: string, password = 'erp-pass') => call('POST', '/auth/login', { identifier, password });
+    const localAsha = (await login('asha', 'Pass1234')).json.token; // local session from before the ERP is switched on
+    process.env.ERP_BASE_URL = `http://localhost:${(erp.address() as any).port}/`;
+    process.env.ERP_API_KEY = 'test-key';
+
+    const zed = await login('EMP-9');
+    assert.equal(zed.status, 200, JSON.stringify(zed.json));
+    assert.equal(zed.json.role, 'employee'); assert.equal(zed.json.userType, 'staff'); assert.equal(zed.json.expiresIn, 3600);
+    assert.equal(zed.json.user.employeeCode, 'EMP-9'); assert.equal(zed.json.user.phone, '900'); assert.equal(zed.json.user.email, '', 'null from the ERP stays empty');
+    assert.ok(!Buffer.from(zed.json.token.split('.')[1], 'base64').toString().includes('erp-token'), 'the ERP token never reaches the phone');
+    assert.ok(!(await prisma.erpSession.findFirstOrThrow()).token.includes('erp-token'), 'stored encrypted');
+    const zt = zed.json.token;
+    assert.equal((await call('GET', '/me', undefined, zt)).json.employeeCode, 'EMP-9');
+    assert.equal(validateCalls, 0, 'a fresh login is trusted for 60 seconds');
+    forgetValidations();
+    const both = await Promise.all([call('GET', '/me', undefined, zt), call('GET', '/me/today', undefined, zt)]);
+    assert.deepEqual(both.map(x => x.status), [200, 200]); assert.equal(validateCalls, 1, 'parallel requests share one check');
+
+    assert.equal((await login('boss')).json.role, 'owner');
+    const bossT = (await login('boss')).json.token;
+    assert.equal((await call('GET', '/owner/dashboard', undefined, bossT)).status, 200);
+    assert.equal((await call('GET', '/me', undefined, bossT)).status, 401);
+    assert.equal((await call('GET', '/owner/dashboard', undefined, zt)).status, 401, 'staff cannot use the owner API');
+    assert.equal((await login('mgr')).json.role, 'employee', 'manager is an employee');
+    assert.equal((await login('gone')).json.code, 'INACTIVE');
+    assert.equal((await login('emp-9', 'nope')).json.code, 'BAD_CREDENTIALS');
+    assert.equal((await login('locked')).status, 429);
+
+    // local accounts: employees are no longer checked here, the backup owner still is
+    assert.equal((await login('asha', 'Pass1234')).json.code, 'BAD_CREDENTIALS', 'the ERP decides, not the local account');
+    assert.equal((await call('GET', '/me', undefined, localAsha)).status, 401, 'old local sessions stop working');
+    assert.equal((await login('owner', 'owner123')).status, 200);
+    assert.equal((await call('GET', '/owner/dashboard', undefined, ot)).status, 200);
+    assert.equal((await call('POST', '/owner/employees', { name: 'No', username: 'nope', password: 'Pass1234' }, bossT)).json.code, 'ERP_MANAGED');
+
+    // ERP trouble is never reported as a wrong password and never signs people out
+    forgetValidations();
+    for (const m of ['down', 'ip']) { mode = m; assert.equal((await call('GET', '/me', undefined, zt)).status, 503); assert.equal((await login('emp-9')).status, 503); }
+    mode = 'ok';
+    process.env.ERP_API_KEY = 'wrong';
+    assert.equal((await call('GET', '/me', undefined, zt)).json.code, 'ERP_CONFIG');
+    process.env.ERP_API_KEY = 'test-key';
+    assert.equal((await call('GET', '/me', undefined, zt)).status, 200, 'session survived the outage');
+
+    // deactivated / password changed in the ERP: stopped at the next check
+    tokens.clear(); forgetValidations();
+    assert.equal((await call('GET', '/me', undefined, zt)).status, 401);
+    assert.equal((await call('GET', '/me', undefined, zt)).status, 401, 'session is gone');
+
+    erp.close(); delete process.env.ERP_BASE_URL; delete process.env.ERP_API_KEY;
+    // keep the assertions about the local owner session shape
+    assert.equal(o.json.userType, 'owner'); assert.equal(o.json.user.username, 'owner'); assert.equal(o.json.user.passwordHash, undefined);
+  }
 
   const csv = await call('GET', `/owner/report/export.csv?month=${new Date().toISOString().slice(0, 7)}`, undefined, ot);
   assert.equal(csv.status, 200);

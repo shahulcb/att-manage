@@ -2,9 +2,10 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { prisma, getSettings, audit } from './db';
-import { requireRole, sign, uid } from './auth';
+import { requireRole, sign, uid, Claims } from './auth';
 import { HttpError, wrap, localParts, hhmm } from './util';
-import { erpLogin, checkLoginAllowed, recordLoginFail, clearLoginFails } from './erp';
+import { erpEnabled, erpLogin, checkLoginAllowed, recordLoginFail, clearLoginFails } from './erp';
+import { createErpSession } from './erpSession';
 import { processPunch, markAbsentees, leaveOn, eachDate, applyLeaveRows } from './punch';
 import { issueChallenge } from './challenge';
 import { state as localOwnerState } from './bootstrap';
@@ -15,14 +16,16 @@ import { countLeaveDays, checkQuota, allBalances, balanceFor, leaveYearOf, leave
 export const router = Router();
 const owner = requireRole('owner'), emp = requireRole('employee');
 
-const maskSettings = (s: any) => ({ ...s, erpLoginHeaders: s.erpLoginHeaders && s.erpLoginHeaders !== '{}' ? '********' : '{}' });
-const publicEmp = (e: any) => ({ id: e.id, externalId: e.externalId, name: e.name, email: e.email, phone: e.phone, department: e.department, active: e.active, faceStatus: e.faceStatus, faceNote: e.faceNote });
+const publicEmp = (e: any) => ({ id: e.id, externalId: e.externalId, name: e.name, email: e.email, phone: e.phone, employeeCode: e.employeeCode, userType: e.userType || 'employee', department: e.department, active: e.active, faceStatus: e.faceStatus, faceNote: e.faceNote });
 const publicCfg = (s: any) => ({ leaveQuotaEnabled: s.leaveQuotaEnabled, leaveYearStartMonth: s.leaveYearStartMonth, lunchStart: s.lunchStart, lunchEnd: s.lunchEnd, lunchMinutes: s.lunchMinutes, orgName: s.orgName, officeLat: s.officeLat, officeLng: s.officeLng, radiusM: s.radiusM, workStart: s.workStart, workEnd: s.workEnd, graceMinutes: s.graceMinutes, workDays: s.workDays, timezone: s.timezone, maxAccuracyM: s.maxAccuracyM });
 
 // ---------- auth ----------
-// Accounts live in the User collection (username + bcrypt hash). The company ERP is only a fallback for unknown usernames
-// and only when an ERP address has been configured.
+// ERP configured (ERP_BASE_URL): the ERP checks every password. Only the local backup owner is checked here.
+// ERP not configured: local accounts in the User collection (username + bcrypt hash).
 const DUMMY_HASH = bcrypt.hashSync('not-a-real-password', 10); // equalises timing when the username does not exist
+/** Login reply: `role` (owner | employee) drives permissions; `userType` is the ERP's own value; `user` holds the details. */
+const session = (claims: Claims, name: string, userType: string, user: object, ttlSeconds?: number) => ({ token: sign(claims, ttlSeconds), role: claims.role, name, userType, user, ...(ttlSeconds && { expiresIn: ttlSeconds }) });
+
 router.post('/auth/login', wrap(async (req, res) => {
   const b = z.object({ identifier: z.string().min(1).max(200), password: z.string().min(1).max(200) }).parse(req.body);
   const username = b.identifier.trim().toLowerCase();
@@ -31,7 +34,7 @@ router.post('/auth/login', wrap(async (req, res) => {
   const bad = () => { recordLoginFail(key); return new HttpError(401, 'BAD_CREDENTIALS', 'Wrong username or password'); };
 
   const u = await prisma.user.findUnique({ where: { username } });
-  if (u || !(await prisma.settings.findUnique({ where: { id: 'main' } }))?.erpLoginUrl) {
+  if (!erpEnabled() || u?.role === 'OWNER') {
     const ok = await bcrypt.compare(b.password, u ? u.passwordHash : DUMMY_HASH);
     if (!u || !ok) throw bad();
     if (!u.active) throw new HttpError(403, 'INACTIVE', 'Your account is deactivated. Contact the owner.');
@@ -39,28 +42,37 @@ router.post('/auth/login', wrap(async (req, res) => {
     if (u.role === 'OWNER') {
       if (localOwnerState.localOwnerLocked) throw new HttpError(403, 'OWNER_LOCKED', 'Owner sign-in is disabled until a strong OWNER_PASSWORD is set on the server.');
       await prisma.user.update({ where: { id: u.id }, data: { lastLoginAt: new Date() } });
-      return res.json({ token: sign({ role: 'owner', id: u.id }), role: 'owner', name: 'Owner' });
+      return res.json(session({ role: 'owner', id: u.id }, 'Owner', 'owner', { username: u.username }));
     }
     const e = u.employeeId ? await prisma.employee.findUnique({ where: { id: u.employeeId } }) : null;
     if (!e) throw new HttpError(403, 'NO_PROFILE', 'This account has no employee profile. Contact the owner.');
     if (!e.active) throw new HttpError(403, 'INACTIVE', 'Your account is deactivated. Contact the owner.');
     await prisma.user.update({ where: { id: u.id }, data: { lastLoginAt: new Date() } });
-    return res.json({ token: sign({ role: 'employee', id: e.id }), role: 'employee', name: e.name });
+    return res.json(session({ role: 'employee', id: e.id }, e.name, e.userType || 'employee', { ...publicEmp(e), username: u.username }));
   }
 
-  // unknown username and an ERP is configured: ask the ERP
+  // the ERP checks the password
   let user;
   try { user = await erpLogin(username, b.password); }
   catch (e: any) { if (e instanceof HttpError && e.code === 'BAD_CREDENTIALS') throw bad(); throw e; }
   clearLoginFails(key);
-  if (!user.active) throw new HttpError(403, 'INACTIVE', 'Your account is deactivated in the company system.');
-  if (user.isOwner) return res.json({ token: sign({ role: 'owner', id: 'erp:' + user.externalId }), role: 'owner', name: user.name });
+  const { externalId, name, email, phone, employeeCode, userType } = user;
+  if (!user.active) {
+    await prisma.employee.updateMany({ where: { externalId }, data: { active: false } }); // stop absent-marking too
+    throw new HttpError(403, 'INACTIVE', 'Your account is deactivated in the company system.');
+  }
+  if (user.isOwner) {
+    const sid = await createErpSession({ externalId, isOwner: true, token: user.token, expiresIn: user.expiresIn });
+    return res.json(session({ role: 'owner', id: 'erp:' + externalId, sid }, name, userType, { externalId, name, email, phone, employeeCode, userType, username }, user.expiresIn));
+  }
   const e = await prisma.employee.upsert({
-    where: { externalId: user.externalId },
-    update: { name: user.name, email: user.email, department: user.department, active: true },
-    create: { externalId: user.externalId, name: user.name, email: user.email, department: user.department },
+    where: { externalId },
+    // an optional field the ERP leaves empty never wipes what is already stored
+    update: { name, active: true, userType, ...(email && { email }), ...(phone && { phone }), ...(employeeCode && { employeeCode }) },
+    create: { externalId, name, email, phone, employeeCode, userType },
   });
-  res.json({ token: sign({ role: 'employee', id: e.id }), role: 'employee', name: e.name });
+  const sid = await createErpSession({ externalId, isOwner: false, token: user.token, expiresIn: user.expiresIn });
+  res.json(session({ role: 'employee', id: e.id, sid }, e.name, userType || 'employee', { ...publicEmp(e), username }, user.expiresIn));
 }));
 
 // ---------- employee ----------
@@ -201,7 +213,7 @@ router.get('/owner/dashboard', owner, wrap(async (_req, res) => {
 
 router.get('/owner/settings', owner, wrap(async (_req, res) => {
   const s = await getSettings();
-  res.json(maskSettings(s));
+  res.json(s);
 }));
 router.put('/owner/settings', owner, wrap(async (req, res) => {
   const t = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
@@ -213,9 +225,6 @@ router.put('/owner/settings', owner, wrap(async (req, res) => {
     leaveQuotaEnabled: z.boolean(), leaveQuotaCasual: z.number().min(0).max(366).multipleOf(0.5), leaveQuotaSick: z.number().min(0).max(366).multipleOf(0.5), leaveQuotaOther: z.number().min(0).max(366).multipleOf(0.5), leaveYearStartMonth: z.number().int().min(1).max(12),
     lunchStart: t, lunchEnd: t, lunchMinutes: z.number().int().min(5).max(240),
     holidays: z.string().regex(/^(\d{4}-\d{2}-\d{2}(,\s*\d{4}-\d{2}-\d{2})*)?$/, 'Holidays must be YYYY-MM-DD dates separated by commas'),
-    erpLoginUrl: z.string(), erpUserField: z.string().min(1), erpPassField: z.string().min(1), erpUserPath: z.string(), erpOwnerRoles: z.string(),
-    erpLoginMap: z.string().refine(v => { try { JSON.parse(v); return true; } catch { return false; } }, 'must be JSON'),
-    erpLoginHeaders: z.string().refine(v => { try { JSON.parse(v); return true; } catch { return false; } }, 'must be JSON'),
   }).partial().parse(req.body);
   if ((b.workStart || b.workEnd) && hhmm(b.workStart ?? (await getSettings()).workStart) >= hhmm(b.workEnd ?? (await getSettings()).workEnd))
     throw new HttpError(400, 'VALIDATION', 'Work end must be after work start');
@@ -224,11 +233,10 @@ router.put('/owner/settings', owner, wrap(async (req, res) => {
     if (hhmm(ls) >= hhmm(le)) throw new HttpError(400, 'VALIDATION', 'Lunch end must be after lunch start');
     if (hhmm(ls) < hhmm(ws) || hhmm(le) > hhmm(we)) throw new HttpError(400, 'VALIDATION', 'Lunch window must be inside work hours'); }
   if (b.timezone) { try { new Intl.DateTimeFormat('en', { timeZone: b.timezone }); } catch { throw new HttpError(400, 'VALIDATION', 'Unknown timezone'); } }
-  if (b.erpLoginHeaders === '********') delete b.erpLoginHeaders;
   await getSettings();
   const s = await prisma.settings.update({ where: { id: 'main' }, data: b });
   await audit('SETTINGS', Object.keys(b));
-  res.json(maskSettings(s));
+  res.json(s);
 }));
 
 router.get('/owner/employees', owner, wrap(async (_req, res) => {
@@ -239,13 +247,16 @@ router.get('/owner/employees', owner, wrap(async (_req, res) => {
 
 const randomPassword = () => { const c = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'; return Array.from({ length: 10 }, () => c[Math.floor(Math.random() * c.length)]).join(''); };
 
+const erpManaged = () => new HttpError(409, 'ERP_MANAGED', 'Accounts are managed in the company system (ERP).');
+
 // create an employee together with their sign-in account
 router.post('/owner/employees', owner, wrap(async (req, res) => {
+  if (erpEnabled()) throw erpManaged();
   const b = z.object({
     name: z.string().trim().min(2).max(80), username: z.string().trim().toLowerCase().regex(/^[a-z0-9._-]{3,30}$/, 'Username: 3-30 letters, numbers, . _ -'),
     password: z.string().min(8, 'Password must be at least 8 characters').max(100).optional(),
     externalId: z.string().trim().regex(/^[A-Za-z0-9_-]{1,20}$/, 'Employee ID: letters, numbers, - _').optional(),
-    department: z.string().trim().max(60).default(''), email: z.string().trim().max(120).default(''), phone: z.string().trim().max(30).default(''),
+    employeeCode: z.string().trim().max(40).default(''), department: z.string().trim().max(60).default(''), email: z.string().trim().max(120).default(''), phone: z.string().trim().max(30).default(''),
   }).parse(req.body);
   if (await prisma.user.findUnique({ where: { username: b.username } })) throw new HttpError(409, 'USERNAME_TAKEN', 'That username is already used');
   let externalId = b.externalId;
@@ -256,7 +267,7 @@ router.post('/owner/employees', owner, wrap(async (req, res) => {
   if (await prisma.employee.findUnique({ where: { externalId } })) throw new HttpError(409, 'ID_TAKEN', 'That employee ID is already used');
   const password = b.password ?? randomPassword();
   const created = await prisma.$transaction(async tx => {
-    const e = await tx.employee.create({ data: { externalId: externalId!, name: b.name, email: b.email, phone: b.phone, department: b.department } });
+    const e = await tx.employee.create({ data: { externalId: externalId!, name: b.name, email: b.email, phone: b.phone, employeeCode: b.employeeCode, department: b.department } });
     await tx.user.create({ data: { username: b.username, passwordHash: await bcrypt.hash(password, 10), role: 'EMPLOYEE', employeeId: e.id } });
     return e;
   });
@@ -265,6 +276,7 @@ router.post('/owner/employees', owner, wrap(async (req, res) => {
 }));
 
 router.post('/owner/employees/:id/reset-password', owner, wrap(async (req, res) => {
+  if (erpEnabled()) throw erpManaged();
   const b = z.object({ password: z.string().min(8).max(100).optional() }).parse(req.body ?? {});
   const u = await prisma.user.findUnique({ where: { employeeId: String(req.params.id) } });
   if (!u) throw new HttpError(404, 'NO_ACCOUNT', 'This employee has no sign-in account');

@@ -1,48 +1,95 @@
-import { getSettings } from './db';
 import { HttpError } from './util';
 
-export const get = (o: any, path: string) => (path ? path.split('.').reduce((a, k) => (a == null ? a : a[k]), o) : o);
-
-export type ErpUser = { externalId: string; name: string; email: string; department: string; active: boolean; isOwner: boolean };
-
 /**
- * Verifies a username/password against the main ERP's login API and returns the user profile.
- * The ERP stays the single source of truth for passwords; we never store them.
+ * Client for the main ERP's login and token-validation APIs (v1). Server to server only.
+ * Configuration comes from the environment, never from the database or the app:
+ *   ERP_BASE_URL  e.g. https://erp.example.com      (empty = ERP login off, local accounts are used)
+ *   ERP_API_KEY   sent as X-API-Key on every request
+ * Never log request bodies, tokens or the API key.
  */
-export async function erpLogin(username: string, password: string): Promise<ErpUser> {
-  const s = await getSettings();
-  if (!s.erpLoginUrl) throw new HttpError(503, 'ERP_NOT_CONFIGURED', 'ERP login is not configured yet');
-  let extra: Record<string, string> = {};
-  try { extra = JSON.parse(s.erpLoginHeaders || '{}'); } catch { /* ignore bad json */ }
+export const erpEnabled = () => !!process.env.ERP_BASE_URL?.trim();
+
+const LOGIN_PATH = '/api/external/v1/auth/login';
+const VALIDATE_PATH = '/api/external/v1/auth/validate';
+
+export type ErpUser = {
+  externalId: string; name: string; email: string; phone: string; employeeCode: string;
+  userType: string; active: boolean; isOwner: boolean;
+};
+
+/** admin and owner become the Owner here; manager and staff are employees. */
+const OWNER_TYPES = ['admin', 'owner'];
+
+const unavailable = () => new HttpError(503, 'ERP_UNAVAILABLE', 'The company system is not reachable. Please try again shortly.');
+
+function setupError(detail: string) {
+  console.error('ERP configuration problem:', detail);
+  return new HttpError(503, 'ERP_CONFIG', 'Sign-in with the company system is not set up correctly. Contact the administrator.');
+}
+
+async function request(path: string, init: { method: string; headers?: Record<string, string>; body?: string; timeoutMs: number }) {
+  const base = (process.env.ERP_BASE_URL ?? '').trim().replace(/\/+$/, '');
+  const apiKey = (process.env.ERP_API_KEY ?? '').trim();
+  if (!apiKey) throw setupError('ERP_API_KEY is not set');
+  if (process.env.NODE_ENV === 'production' && !base.startsWith('https://')) throw setupError('ERP_BASE_URL must start with https://');
 
   let res: Response;
   try {
-    res = await fetch(s.erpLoginUrl, {
-      method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', ...extra },
-      body: JSON.stringify({ [s.erpUserField]: username, [s.erpPassField]: password }), signal: AbortSignal.timeout(15000),
+    res = await fetch(base + path, {
+      method: init.method, body: init.body, redirect: 'error', signal: AbortSignal.timeout(init.timeoutMs),
+      headers: { accept: 'application/json', 'x-api-key': apiKey, ...init.headers },
     });
-  } catch { throw new HttpError(503, 'ERP_UNAVAILABLE', 'The company system is not reachable. Try again shortly.'); }
+  } catch { throw unavailable(); }
 
-  if ([400, 401, 403, 404, 422].includes(res.status)) throw new HttpError(401, 'BAD_CREDENTIALS', 'Wrong username or password');
-  if (!res.ok) throw new HttpError(503, 'ERP_UNAVAILABLE', `The company system returned an error (${res.status}).`);
+  let body: any = null;
+  try { body = await res.json(); } catch { /* handled by the caller */ }
 
-  let body: any;
-  try { body = await res.json(); } catch { throw new HttpError(502, 'ERP_BAD_RESPONSE', 'Company system sent an unreadable response'); }
-  const u = get(body, s.erpUserPath);
-  const m = JSON.parse(s.erpLoginMap) as Record<string, string>;
-  const externalId = String(get(u, m.externalId) ?? '').trim();
-  if (!u || !externalId) throw new HttpError(502, 'ERP_BAD_RESPONSE', 'Company system response has no user id (check the login field mapping)');
-  const role = String(get(u, m.role) ?? '').toLowerCase();
-  const owners = s.erpOwnerRoles.split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+  // problems that are ours (or the allow-list's), not the user's: never report them as a wrong password
+  if (body?.error === 'invalid_api_key') throw setupError('the ERP rejected the API key');
+  if (res.status === 403) throw setupError(body?.error === 'ip_not_allowed' ? "this server's IP address is not on the ERP allow-list" : 'the ERP refused the request (403)');
+  if (res.status === 429) {
+    const wait = Number(res.headers.get('retry-after') || body?.retryAfter || 900);
+    throw new HttpError(429, 'TOO_MANY_ATTEMPTS', `Too many attempts. Try again in ${Math.max(1, Math.ceil(wait / 60))} minute(s).`);
+  }
+  if (res.status >= 500) throw unavailable();
+  return { status: res.status, body };
+}
+
+const text = (v: unknown) => (v == null || typeof v === 'object' ? '' : String(v).trim());
+
+function toUser(u: any): ErpUser {
+  const externalId = text(u?.id);
+  if (!externalId || typeof u.active !== 'boolean') throw new HttpError(502, 'ERP_BAD_RESPONSE', 'The company system sent an unexpected response');
+  const userType = text(u.user_type).toLowerCase();
   return {
-    externalId, name: String(get(u, m.name) ?? externalId).trim(), email: String(get(u, m.email) ?? ''),
-    department: String(get(u, m.department) ?? ''),
-    active: m.active ? ![false, 0, 'false', '0', 'inactive'].includes(get(u, m.active)) : true,
-    isOwner: !!role && owners.includes(role),
+    externalId, userType, active: u.active, isOwner: OWNER_TYPES.includes(userType),
+    name: text(u.name) || externalId, email: text(u.email), phone: text(u.phone), employeeCode: text(u.employee_code),
   };
 }
 
-// simple in-memory brute-force guard: 8 failures / 15 min per ip+username
+/** Checks the password with the ERP. A deactivated user comes back with active=false and no token. */
+export async function erpLogin(username: string, password: string): Promise<ErpUser & { token: string; expiresIn: number }> {
+  const { status, body } = await request(LOGIN_PATH, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username, password }), timeoutMs: 15000,
+  });
+  if (status === 401) throw new HttpError(401, 'BAD_CREDENTIALS', 'Wrong username or password');
+  if (status !== 200) throw new HttpError(502, 'ERP_BAD_RESPONSE', `The company system sent an unexpected response (${status})`);
+  const user = toUser(body?.user);
+  const token = text(body?.token), expiresIn = Number(body?.expires_in);
+  if (user.active && (!token || !(expiresIn > 0))) throw new HttpError(502, 'ERP_BAD_RESPONSE', 'The company system did not return a session token');
+  return { ...user, token, expiresIn };
+}
+
+/** null = the token is no longer valid (expired, revoked, password changed or user deactivated). Throws when it cannot be checked. */
+export async function erpValidate(token: string): Promise<{ id: string; userType: string } | null> {
+  const { status, body } = await request(VALIDATE_PATH, { method: 'GET', headers: { authorization: `Bearer ${token}` }, timeoutMs: 5000 });
+  if (status === 401 || body?.valid === false) return null;
+  if (status !== 200 || body?.valid !== true) throw unavailable();
+  if (body.user?.active === false) return null;
+  return { id: text(body.user?.id), userType: text(body.user?.user_type).toLowerCase() };
+}
+
+// simple in-memory brute-force guard: 8 failures / 15 min per ip+username (the ERP also locks a username after 5)
 const fails = new Map<string, { n: number; t: number }>();
 export function checkLoginAllowed(key: string) {
   const f = fails.get(key);

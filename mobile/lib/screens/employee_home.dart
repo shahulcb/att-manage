@@ -135,7 +135,8 @@ class _EmployeeHomeState extends State<EmployeeHome> with WidgetsBindingObserver
       child: Column(mainAxisSize: MainAxisSize.min, children: [
         Avatar(me!['name'], radius: 36), const SizedBox(height: 12),
         Text(me!['name'], textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 20)),
-        Text('${me!['externalId']}${'${me!['department']}'.isEmpty ? '' : ' · ${me!['department']}'}', style: const TextStyle(color: C.muted)),
+        Text(['${me!['employeeCode'] ?? ''}'.isEmpty ? '${me!['externalId']}' : '${me!['employeeCode']}', '${me!['userType'] ?? ''}'].where((v) => v.isNotEmpty).join(' · '), style: const TextStyle(color: C.muted)),
+        if ('${me!['phone'] ?? ''}'.isNotEmpty) Text('${me!['phone']}', style: const TextStyle(color: C.muted)),
         const SizedBox(height: 6),
         Chip(label: Text(me!['faceStatus'] == 'REGISTERED' ? 'Face verified' : me!['faceStatus'] == 'PENDING' ? 'Face pending approval' : 'Face not registered'), backgroundColor: C.accentSoft, side: BorderSide.none),
         const SizedBox(height: 14),

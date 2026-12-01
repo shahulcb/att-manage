@@ -6,7 +6,8 @@ import { router } from './routes';
 import { errorHandler } from './util';
 import { ensureOwner } from './bootstrap';
 import { getSettings, prisma } from './db';
-import { markAbsentees } from './punch';
+import { nightlyAbsentCheck } from './punch';
+import { removeExpiredErpSessions } from './erpSession';
 
 export const app = express();
 app.use(cors());
@@ -28,8 +29,10 @@ if (require.main === module) {
   boot().then(async () => {
     app.listen(port, '0.0.0.0', () => console.log(`API on :${port}`));
     // mark absentees every night at 23:55 for working days (uses org timezone date)
+    cron.schedule('17 * * * *', async () => { try { await removeExpiredErpSessions(); } catch (e: any) { console.error('session cleanup failed:', e.message); } });
     // keep the face-check log for 90 days
     cron.schedule('58 23 * * *', async () => { const n = await prisma.faceAttempt.deleteMany({ where: { createdAt: { lt: new Date(Date.now() - 90 * 86400000) } } }); console.log('old face attempts removed', n.count); });
-    cron.schedule('55 23 * * *', async () => { const s = await getSettings(); console.log('absent marked', await markAbsentees(), s.timezone); });
+    // every 5 minutes; acts only after 23:55 in the ORGANISATION's timezone (Render's clock is UTC, so a fixed server-time cron would run at the wrong hour)
+    cron.schedule('*/5 * * * *', async () => { try { const n = await nightlyAbsentCheck(); if (n) console.log('absent marked:', n); } catch (e: any) { console.error('nightly absent check failed:', e.message); } });
   }).catch(e => { console.error('FATAL: server could not start:', e.message); process.exit(1); });
 }

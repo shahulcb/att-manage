@@ -25,9 +25,12 @@ flutter run                 # emulator: server defaults to http://10.0.2.2:4000/
 The server address is fixed when the app is built: `flutter run --dart-define=API_BASE=http://<your-computer-LAN-IP>:4000/api` (over USB: `adb reverse tcp:4000 tcp:4000` and `http://localhost:4000/api`).
 Use HTTPS in production (cleartext is enabled only for development).
 
-## Accounts and the (optional) company ERP
-Sign-in uses the `User` collection in MongoDB (username + bcrypt hash). The owner creates employees in the app (Employees tab, + button), can reset a password (a generated one is shown once) and can deactivate an account.
-A company ERP login can optionally be added later by setting `erpLoginUrl` (and its field mapping) in the database `Settings` document. It is only asked for usernames that do not exist locally, and it is off while `erpLoginUrl` is empty.
+## Sign-in: main ERP or local accounts
+Set `ERP_BASE_URL` and `ERP_API_KEY` on the server to sign users in through the ERP (`POST /api/external/v1/auth/login`,
+`GET /api/external/v1/auth/validate`, header `X-API-Key`). The ERP token is kept encrypted on the server, checked on every request
+(remembered for 60 s), and sessions last as long as the ERP token (1 hour). `admin`/`owner` become the Owner; `manager`/`staff` are employees.
+The ERP must allow this server's IP address. While the ERP is on, local employee accounts are disabled; the local `owner` account stays as a backup,
+so give it a strong password. With `ERP_BASE_URL` empty, local accounts in the `User` collection are used.
 
 ## Rules implemented
 - One office location + radius (default 100 m, adjustable); GPS verified on the server too

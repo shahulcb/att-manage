@@ -37,7 +37,5 @@ export async function ensureOwner() {
   state.localOwnerLocked = isProd() && !!owner && (await bcrypt.compare('owner123', owner.passwordHash));
   if (state.localOwnerLocked) console.warn('WARNING: the owner still has the default password, so owner sign-in is DISABLED. Set OWNER_PASSWORD (10+ characters) in the environment.');
 
-  // the old built-in demo ERP no longer exists: drop its address so nothing tries to call it
-  const s = await getSettings();
-  if (s.erpLoginUrl.includes('/mock-erp/')) await prisma.settings.update({ where: { id: 'main' }, data: { erpLoginUrl: '' } });
+  await getSettings();
 }

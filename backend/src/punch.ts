@@ -145,6 +145,17 @@ export async function processPunch(employeeId: string, p: PunchInput) {
   return { ok: true, attendance: rec, distanceM: Math.round(dist), score: Number(score.toFixed(3)), nonWorkingDay: !isWorkDay(s, date, dow) };
 }
 
+/**
+ * Nightly job, driven by the ORGANISATION's timezone (not the server's clock). Called every few minutes; it only does
+ * something from 23:55 local time onward. Safe to run repeatedly: markAbsentees never overwrites an existing record.
+ */
+export async function nightlyAbsentCheck(now: Date = new Date()) {
+  const s = await getSettings();
+  const lp = localParts(now, s.timezone);
+  if (lp.minutes < 23 * 60 + 55) return 0;
+  return markAbsentees(lp.date);
+}
+
 // Every active employee with no record on a working day: LEAVE if approved leave covers it, otherwise ABSENT.
 export async function markAbsentees(forDate?: string) {
   const s = await getSettings();
