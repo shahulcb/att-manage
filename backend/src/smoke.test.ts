@@ -28,56 +28,76 @@ async function call(method: string, path: string, body?: any, token?: string) {
   execSync('npx prisma db push --skip-generate --accept-data-loss', { stdio: 'ignore', env: process.env });
   const { app } = await import('./index');
   const { prisma } = await import('./db');
-  const { ensureOwner } = await import('./bootstrap');
+  const { ensureSettings } = await import('./bootstrap');
   // tests must never depend on (or call) the real ERP settings in .env (Prisma loads .env itself on import)
   for (const k of Object.keys(process.env)) if (k.startsWith('ERP_')) delete process.env[k];
-  await ensureOwner();
+  // ---- stand-in for the main ERP (everyone signs in through it; the app has no local accounts) ----
+  const http = await import('node:http');
+  const people: Record<string, any> = {
+    owner: { id: '0', user_type: 'admin', name: 'Owner', active: true, employee_code: null, email: null, phone: null, pw: 'owner123' },
+    'emp-9': { id: '1042', user_type: 'staff', name: 'Zed Staff', active: true, employee_code: 'EMP-9', email: null, phone: '900' },
+    boss: { id: '1', user_type: 'admin', name: 'Erp Admin', active: true, employee_code: null, email: 'a@x.com', phone: null },
+    mgr: { id: '7', user_type: 'manager', name: 'Erp Manager', active: true, employee_code: 'M7', email: null, phone: null },
+    gone: { id: '8', user_type: 'staff', name: 'Gone', active: false, employee_code: null, email: null, phone: null },
+  };
+  const tokens = new Map<string, any>();
+  let mode = 'ok', validateCalls = 0, n = 0;
+  const erp = http.createServer((rq, rs) => {
+    let body = ''; rq.on('data', d => (body += d));
+    rq.on('end', () => {
+      const send = (status: number, json: any, headers: any = {}) => { rs.writeHead(status, { 'content-type': 'application/json', ...headers }); rs.end(JSON.stringify(json)); };
+      if (rq.headers['x-api-key'] !== 'test-key') return send(401, { error: 'invalid_api_key' });
+      if (mode === 'down') return send(503, { error: 'service_unavailable' });
+      if (mode === 'ip') return send(403, { error: 'ip_not_allowed' });
+      if (rq.method === 'POST' && rq.url === '/api/external/v1/auth/login') {
+        const { username, password } = JSON.parse(body);
+        if (username === 'locked') return send(429, { success: false, retryAfter: 900 }, { 'retry-after': '900' });
+        const u = people[username];
+        if (!u || password !== (u.pw ?? 'erp-pass')) return send(401, { error: 'invalid_credentials' });
+        if (!u.active) return send(200, { user: u });
+        const token = `erp-token-${++n}`; tokens.set(token, u);
+        return send(200, { user: u, token, expires_in: 3600 });
+      }
+      if (rq.method === 'GET' && rq.url === '/api/external/v1/auth/validate') {
+        validateCalls++;
+        const u = tokens.get(String(rq.headers.authorization).replace('Bearer ', ''));
+        return u ? send(200, { valid: true, user: { id: u.id, user_type: u.user_type, active: true } }) : send(401, { valid: false });
+      }
+      send(404, {});
+    });
+  }).listen(0);
+  process.env.ERP_BASE_URL = `http://localhost:${(erp.address() as any).port}/`;
+  process.env.ERP_API_KEY = 'test-key';
+  await ensureSettings();
   const srv = app.listen(0); base = `http://localhost:${(srv.address() as any).port}/api`;
 
-  // ---- accounts live in the User collection ----
+  // ---- sign-in only through the ERP ----
   assert.equal((await call('POST', '/auth/login', { identifier: 'asha', password: 'Pass1234' })).json.code, 'BAD_CREDENTIALS', 'unknown user');
-  const o = await call('POST', '/auth/login', { identifier: 'owner', password: 'owner123' }); // dev default owner
-  assert.equal(o.status, 200); const ot = o.json.token;
+  const o = await call('POST', '/auth/login', { identifier: 'owner', password: 'owner123' });
+  assert.equal(o.status, 200); assert.equal(o.json.role, 'owner'); let ot = o.json.token;
   assert.equal((await call('POST', '/auth/login', { identifier: 'OWNER', password: 'owner123' })).status, 200, 'usernames are case-insensitive');
   assert.equal((await call('POST', '/auth/login', { identifier: 'owner', password: 'wrong' })).json.code, 'BAD_CREDENTIALS');
-  assert.equal(await prisma.user.count({ where: { role: 'OWNER' } }), 1);
   await call('PUT', '/owner/settings', { officeLat: 12.9716, officeLng: 77.5946, radiusM: 100, workStart: '00:00', workEnd: '23:59', graceMinutes: 0, workDays: '0,1,2,3,4,5,6', lunchStart: '00:00', lunchEnd: '00:01', lunchMinutes: 60 }, ot);
 
-  // owner creates employees (profile + sign-in account)
-  const bcrypt = (await import('bcryptjs')).default;
+  // employees exist as profiles; the ERP knows them by the same id
   const { DEMO_EMPLOYEES } = await import('./demoData');
-  const mk = await call('POST', '/owner/employees', { name: 'Asha Kumar', username: 'Asha', password: 'Pass1234', department: 'Sales' }, ot);
-  assert.equal(mk.status, 200, JSON.stringify(mk.json)); assert.equal(mk.json.username, 'asha'); assert.equal(mk.json.employee.externalId, 'E001', 'next employee id is automatic');
-  assert.equal(mk.json.password, undefined, 'a password the owner typed is not echoed back');
-  assert.equal((await call('POST', '/owner/employees', { name: 'Dup', username: 'asha', password: 'Pass1234' }, ot)).json.code, 'USERNAME_TAKEN');
-  assert.equal((await call('POST', '/owner/employees', { name: 'Short', username: 'shorty', password: '123' }, ot)).status, 400, 'password too short');
-  assert.equal((await call('POST', '/owner/employees', { name: 'Bad Name', username: 'a b', password: 'Pass1234' }, ot)).status, 400, 'username characters');
-  assert.equal((await call('POST', '/owner/employees', { name: 'Same Id', username: 'sameid', password: 'Pass1234', externalId: 'E001' }, ot)).json.code, 'ID_TAKEN');
-  assert.equal((await call('POST', '/owner/employees', { name: 'Nobody', username: 'nobody', password: 'Pass1234' }, tok)).status, 401, 'employees cannot create accounts');
-  // the rest of the demo staff, straight into the database (as the seed script does)
-  for (const m of DEMO_EMPLOYEES.filter(x => x.username !== 'asha')) {
-    const e = await prisma.employee.create({ data: { externalId: m.id, name: m.name, email: m.email, department: m.department } });
-    await prisma.user.create({ data: { username: m.username, passwordHash: await bcrypt.hash('Pass1234', 4), role: 'EMPLOYEE', employeeId: e.id } });
+  for (const m of DEMO_EMPLOYEES) {
+    await prisma.employee.create({ data: { externalId: m.id, name: m.name, email: m.email, department: m.department } });
+    people[m.username] = { id: m.id, user_type: 'staff', name: m.name, active: true, employee_code: null, email: m.email, phone: null, pw: 'Pass1234' };
   }
   assert.equal((await call('POST', '/owner/sync', {}, ot)).status, 404, 'manual sync endpoint is gone');
   assert.equal((await call('POST', '/auth/login', { identifier: 'boss', password: 'admin123' })).json.code, 'BAD_CREDENTIALS', 'there are no built-in demo accounts');
   assert.equal((await call('GET', '/mock-erp/login')).status, 404, 'mock ERP is gone');
+  assert.equal((await call('POST', '/owner/employees', { name: 'No', username: 'nope', password: 'Pass1234' }, ot)).status, 404, 'accounts are not created here any more');
+  assert.equal((await call('POST', '/owner/employees/x/reset-password', {}, ot)).status, 404, 'passwords are not reset here any more');
 
-  // generated passwords, reset and deactivate
-  const gen = await call('POST', '/owner/employees', { name: 'Temp Person', username: 'temp.person' }, ot);
-  assert.equal(gen.status, 200); assert.equal(gen.json.password.length, 10, 'a generated password is shown once');
-  assert.equal((await call('POST', '/auth/login', { identifier: 'temp.person', password: gen.json.password })).status, 200);
-  const rp = await call('POST', `/owner/employees/${gen.json.employee.id}/reset-password`, {}, ot);
-  assert.equal(rp.status, 200); assert.notEqual(rp.json.password, gen.json.password);
-  assert.equal((await call('POST', '/auth/login', { identifier: 'temp.person', password: gen.json.password })).json.code, 'BAD_CREDENTIALS', 'old password stops working');
-  assert.equal((await call('POST', '/auth/login', { identifier: 'temp.person', password: rp.json.password })).status, 200);
-  assert.equal((await call('POST', `/owner/employees/${gen.json.employee.id}/active`, { active: false }, ot)).status, 200);
-  assert.equal((await call('POST', '/auth/login', { identifier: 'temp.person', password: rp.json.password })).json.code, 'INACTIVE', 'deactivated accounts cannot sign in');
-  assert.equal((await call('POST', `/owner/employees/${gen.json.employee.id}/active`, { active: true }, ot)).status, 200);
-  assert.equal((await call('POST', '/auth/login', { identifier: 'temp.person', password: rp.json.password })).status, 200);
-  assert.equal((await call('POST', `/owner/employees/${gen.json.employee.id}/active`, { active: false }, ot)).status, 200); // keep the absent count below unchanged
+  // deactivate / reactivate an employee profile
+  const temp = await prisma.employee.create({ data: { externalId: 'E999', name: 'Temp Person' } });
+  assert.equal((await call('POST', `/owner/employees/${temp.id}/active`, { active: false }, ot)).status, 200);
+  assert.equal((await call('POST', `/owner/employees/${temp.id}/active`, { active: true }, ot)).status, 200);
+  assert.equal((await call('POST', `/owner/employees/${temp.id}/active`, { active: false }, ot)).status, 200); // keep the absent count below unchanged
   const list = await call('GET', '/owner/employees', undefined, ot);
-  assert.equal(list.json.find((x: any) => x.externalId === 'E001').username, 'asha', 'owner list shows usernames');
+  assert.ok(list.json.find((x: any) => x.externalId === 'E001') && list.json.every((x: any) => x.passwordHash === undefined));
   assert.equal((await call('GET', '/owner/dashboard', undefined, (await call('POST', '/auth/login', { identifier: 'asha', password: 'Pass1234' })).json.token)).status, 401, 'employee cannot use owner API');
 
   const l = await call('POST', '/auth/login', { identifier: 'asha', password: 'Pass1234' });
@@ -299,44 +319,8 @@ async function call(method: string, path: string, body?: any, token?: string) {
 
   // ---- main ERP login + token validation (stand-in that follows the ERP's published API) ----
   {
-    const http = await import('node:http');
     const { forgetValidations } = await import('./erpSession');
-    const people: Record<string, any> = {
-      'emp-9': { id: '1042', user_type: 'staff', name: 'Zed Staff', active: true, employee_code: 'EMP-9', email: null, phone: '900' },
-      boss: { id: '1', user_type: 'admin', name: 'Erp Admin', active: true, employee_code: null, email: 'a@x.com', phone: null },
-      mgr: { id: '7', user_type: 'manager', name: 'Erp Manager', active: true, employee_code: 'M7', email: null, phone: null },
-      gone: { id: '8', user_type: 'staff', name: 'Gone', active: false, employee_code: null, email: null, phone: null },
-    };
-    const tokens = new Map<string, any>();
-    let mode = 'ok', validateCalls = 0, n = 0;
-    const erp = http.createServer((rq, rs) => {
-      let body = ''; rq.on('data', d => (body += d));
-      rq.on('end', () => {
-        const send = (status: number, json: any, headers: any = {}) => { rs.writeHead(status, { 'content-type': 'application/json', ...headers }); rs.end(JSON.stringify(json)); };
-        if (rq.headers['x-api-key'] !== 'test-key') return send(401, { error: 'invalid_api_key' });
-        if (mode === 'down') return send(503, { error: 'service_unavailable' });
-        if (mode === 'ip') return send(403, { error: 'ip_not_allowed' });
-        if (rq.method === 'POST' && rq.url === '/api/external/v1/auth/login') {
-          const { username, password } = JSON.parse(body);
-          if (username === 'locked') return send(429, { success: false, retryAfter: 900 }, { 'retry-after': '900' });
-          const u = people[username];
-          if (!u || password !== 'erp-pass') return send(401, { error: 'invalid_credentials' });
-          if (!u.active) return send(200, { user: u });
-          const token = `erp-token-${++n}`; tokens.set(token, u);
-          return send(200, { user: u, token, expires_in: 3600 });
-        }
-        if (rq.method === 'GET' && rq.url === '/api/external/v1/auth/validate') {
-          validateCalls++;
-          const u = tokens.get(String(rq.headers.authorization).replace('Bearer ', ''));
-          return u ? send(200, { valid: true, user: { id: u.id, user_type: u.user_type, active: true } }) : send(401, { valid: false });
-        }
-        send(404, {});
-      });
-    }).listen(0);
     const login = (identifier: string, password = 'erp-pass') => call('POST', '/auth/login', { identifier, password });
-    const localAsha = (await login('asha', 'Pass1234')).json.token; // local session from before the ERP is switched on
-    process.env.ERP_BASE_URL = `http://localhost:${(erp.address() as any).port}/`;
-    process.env.ERP_API_KEY = 'test-key';
 
     const zed = await login('EMP-9');
     assert.equal(zed.status, 200, JSON.stringify(zed.json));
@@ -361,12 +345,7 @@ async function call(method: string, path: string, body?: any, token?: string) {
     assert.equal((await login('emp-9', 'nope')).json.code, 'BAD_CREDENTIALS');
     assert.equal((await login('locked')).status, 429);
 
-    // local accounts: employees are no longer checked here, the backup owner still is
-    assert.equal((await login('asha', 'Pass1234')).json.code, 'BAD_CREDENTIALS', 'the ERP decides, not the local account');
-    assert.equal((await call('GET', '/me', undefined, localAsha)).status, 401, 'old local sessions stop working');
-    assert.equal((await login('owner', 'owner123')).status, 200);
-    assert.equal((await call('GET', '/owner/dashboard', undefined, ot)).status, 200);
-    assert.equal((await call('POST', '/owner/employees', { name: 'No', username: 'nope', password: 'Pass1234' }, bossT)).json.code, 'ERP_MANAGED');
+    assert.equal((await call('POST', '/owner/employees', { name: 'No', username: 'nope', password: 'Pass1234' }, bossT)).status, 404);
 
     // ERP trouble is never reported as a wrong password and never signs people out
     forgetValidations();
@@ -378,13 +357,12 @@ async function call(method: string, path: string, body?: any, token?: string) {
     assert.equal((await call('GET', '/me', undefined, zt)).status, 200, 'session survived the outage');
 
     // deactivated / password changed in the ERP: stopped at the next check
-    tokens.clear(); forgetValidations();
+    for (const [k, v] of [...tokens]) if (v === people['emp-9']) tokens.delete(k); // only this person is deactivated in the ERP
+    forgetValidations();
     assert.equal((await call('GET', '/me', undefined, zt)).status, 401);
     assert.equal((await call('GET', '/me', undefined, zt)).status, 401, 'session is gone');
 
-    erp.close(); delete process.env.ERP_BASE_URL; delete process.env.ERP_API_KEY;
-    // keep the assertions about the local owner session shape
-    assert.equal(o.json.userType, 'owner'); assert.equal(o.json.user.username, 'owner'); assert.equal(o.json.user.passwordHash, undefined);
+    assert.equal(o.json.userType, 'admin'); assert.equal(o.json.user.passwordHash, undefined);
   }
 
   const csv = await call('GET', `/owner/report/export.csv?month=${new Date().toISOString().slice(0, 7)}`, undefined, ot);
@@ -501,16 +479,13 @@ async function call(method: string, path: string, body?: any, token?: string) {
     } finally { globalThis.fetch = realFetch; delete process.env.GITHUB_REPO; }
   }
 
-  // ---- production start: never crashes, never leaves owner/owner123 open ----
-  const { ensureOwner: boot2 } = await import('./bootstrap');
-  const oldEnv = process.env.NODE_ENV, oldPw = process.env.OWNER_PASSWORD;
-  process.env.NODE_ENV = 'production'; delete process.env.OWNER_PASSWORD;
-  await boot2(); // no OWNER_PASSWORD: must still start
-  assert.equal((await call('POST', '/auth/login', { identifier: 'owner', password: 'owner123' })).json.code, 'OWNER_LOCKED', 'default owner password is refused in production');
-  process.env.OWNER_PASSWORD = 'a-much-stronger-pw-1';
-  await boot2(); // strong password given: stored password is updated and login re-enabled
-  assert.equal((await call('POST', '/auth/login', { identifier: 'owner', password: 'a-much-stronger-pw-1' })).status, 200, 'owner can log in with OWNER_PASSWORD');
-  assert.equal((await call('POST', '/auth/login', { identifier: 'owner', password: 'owner123' })).status, 401, 'old default no longer works');
-  process.env.NODE_ENV = oldEnv; if (oldPw === undefined) delete process.env.OWNER_PASSWORD; else process.env.OWNER_PASSWORD = oldPw;
+  // ---- sign-in not set up: nobody gets in, there is no backup account ----
+  {
+    const url = process.env.ERP_BASE_URL; delete process.env.ERP_BASE_URL;
+    assert.equal((await call('POST', '/auth/login', { identifier: 'owner', password: 'owner123' })).json.code, 'ERP_CONFIG');
+    assert.equal((await call('GET', '/owner/dashboard', undefined, ot)).status, 401, 'sessions stop working without the ERP');
+    process.env.ERP_BASE_URL = url;
+  }
+  erp.close();
   console.log('ALL SMOKE TESTS PASSED'); srv.close(); await prisma.$disconnect(); await mongo.stop();
 })().catch(e => { console.error(e); process.exit(1); });

@@ -22,12 +22,9 @@ export function requireRole(role: 'owner' | 'employee') {
       if (c.role !== role) throw new Error();
     } catch { return next(denied()); }
     try {
-      if (c.sid) {
-        if (!erpEnabled()) throw denied();
-        await checkErpSession(c.sid, c.role); // asks the ERP (cached for 60 s)
-      } else if (erpEnabled() && (c.role !== 'owner' || c.id.startsWith('erp:'))) {
-        throw denied(); // with the ERP on, only the local backup owner may work without an ERP session
-      }
+      // every session belongs to an ERP sign-in; the ERP is asked again (cached for 60 s)
+      if (!c.sid || !erpEnabled()) throw denied();
+      await checkErpSession(c.sid, c.role);
       (req as any).user = c;
       next();
     } catch (e) { next(e); }
