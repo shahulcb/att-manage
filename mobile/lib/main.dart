@@ -25,8 +25,8 @@ void main() async {
   // a rejected/expired session sends the user to the login screen from anywhere in the app
   Api.i.onUnauthorized = (msg) => navKey.currentState?.pushAndRemoveUntil(fadeRoute(LoginScreen(message: msg)), (_) => false);
   runApp(const AttendanceApp());
-  // look for a newer app version shortly after start (quiet if none)
-  Future.delayed(const Duration(seconds: 3), () => Updater.checkOnStart(navKey));
+  // look for a newer app version (no sign-in needed); the banner on every screen shows it
+  Updater.i.start();
 }
 
 class AttendanceApp extends StatelessWidget {
@@ -42,7 +42,17 @@ class AttendanceApp extends StatelessWidget {
       // big system font sizes are respected up to a limit so layouts never break
       builder: (context, child) {
         final mq = MediaQuery.of(context);
-        return MediaQuery(data: mq.copyWith(textScaler: mq.textScaler.clamp(minScaleFactor: 0.9, maxScaleFactor: 1.25)), child: child!);
+        return MediaQuery(
+          data: mq.copyWith(textScaler: mq.textScaler.clamp(minScaleFactor: 0.9, maxScaleFactor: 1.25)),
+          // update banner above every screen; while it is visible it already covers the status bar, so screens skip their top inset
+          child: Column(children: [
+            UpdateBanner(onTap: () { final c = navKey.currentContext; if (c != null) Updater.i.showDialogNow(c); }),
+            Expanded(child: ValueListenableBuilder<UpdateInfo?>(
+              valueListenable: Updater.i.available,
+              builder: (context, u, _) => u == null ? child! : MediaQuery.removePadding(context: context, removeTop: true, child: child!),
+            )),
+          ]),
+        );
       },
     );
   }

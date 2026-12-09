@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../api.dart';
 import '../punch_service.dart';
 import '../theme.dart';
+import '../updater.dart';
 import '../widgets/ui.dart';
 
 class OwnerSettings extends StatefulWidget {
@@ -121,6 +122,8 @@ class _OwnerSettingsState extends State<OwnerSettings> {
       _t('holidays', 'Holiday dates (YYYY-MM-DD, comma separated)', lines: 2),
       const SizedBox(height: 20),
       ActionButton(label: 'Save settings', icon: Icons.check_rounded, onPressed: save, loading: saving, dark: true),
+      const SizedBox(height: 14),
+      Center(child: Text('App version ${Updater.i.label}', style: const TextStyle(color: C.muted, fontSize: 12))),
     ]);
   }
 }

@@ -3,6 +3,7 @@ import 'package:flutter_animate/flutter_animate.dart';
 import '../api.dart';
 import '../main.dart' show fadeRoute;
 import '../theme.dart';
+import '../updater.dart';
 import '../widgets/ui.dart';
 import 'employee_shell.dart';
 import 'owner_shell.dart';
@@ -118,6 +119,8 @@ class _LoginScreenState extends State<LoginScreen> {
                       ActionButton(label: 'Sign in', icon: Icons.arrow_forward_rounded, onPressed: _login, loading: busy, dark: true),
                       const SizedBox(height: 14),
                       const Text('Forgot your password? Reset it in the company system.', textAlign: TextAlign.center, style: TextStyle(color: C.muted, fontSize: 12)),
+                      const SizedBox(height: 6),
+                      const VersionLine(),
                     ]),
                   ),
                 ),

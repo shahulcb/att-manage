@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../api.dart';
 import '../theme.dart';
+import '../updater.dart';
 import '../widgets/charts.dart';
 import '../widgets/ui.dart';
 
@@ -53,6 +54,8 @@ class _OwnerDashboardState extends State<OwnerDashboard> {
           Text('Owner', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 22)),
         ])),
         RoundIcon(Icons.inbox_rounded, dark: false, label: 'Requests', dot: pending > 0, onTap: widget.goToRequests),
+        const SizedBox(width: 8),
+        RoundIcon(Icons.system_update_rounded, dark: false, label: 'Check for updates', onTap: () => Updater.i.checkManually(context)),
         const SizedBox(width: 8),
         RoundIcon(Icons.logout_rounded, dark: false, label: 'Sign out', onTap: () async { if (await confirm(context, 'Sign out', 'Do you want to sign out?', yes: 'Sign out')) widget.onLogout(); }),
       ]).reveal(0),

@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
@@ -7,10 +9,39 @@ import 'package:path_provider/path_provider.dart';
 import 'api.dart';
 import 'theme.dart';
 
-/// In-app update: asks the server for the newest release (built by the GitHub Action), downloads the APK and opens
+class UpdateInfo {
+  final String version, notes;
+  final int? size;
+  const UpdateInfo(this.version, this.notes, this.size);
+}
+
+/// In-app update: asks the server (no sign-in needed) for the newest release built by the GitHub Action, downloads the APK and opens
 /// Android's installer. Android itself asks the user to confirm the install.
-class Updater {
-  static bool _checked = false;
+class Updater with WidgetsBindingObserver {
+  Updater._();
+  static final Updater i = Updater._();
+  /// set while a newer version exists; the banner on every screen listens to it
+  final ValueNotifier<UpdateInfo?> available = ValueNotifier(null);
+  String current = '', build = '';
+  // ignore: unused_field
+  Timer? _timer;
+  bool _dialogOpen = false;
+
+  /// "1.0.4 (build 9)"
+  String get label => current.isEmpty ? '' : '$current (build $build)';
+
+  /// Call once at start: checks now, every 30 minutes, and whenever the app comes back to the foreground.
+  Future<void> start() async {
+    if (!Platform.isAndroid) return;
+    final info = await PackageInfo.fromPlatform();
+    current = info.version; build = info.buildNumber;
+    WidgetsBinding.instance.addObserver(this);
+    _timer = Timer.periodic(const Duration(minutes: 30), (_) => refresh());
+    await refresh();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) { if (state == AppLifecycleState.resumed) refresh(); }
 
   static List<int> _v(String s) => s.split('.').map((x) => int.tryParse(x) ?? 0).toList();
   static bool _newer(String a, String b) {
@@ -22,29 +53,87 @@ class Updater {
     return false;
   }
 
-  static void checkOnStart(GlobalKey<NavigatorState> key) {
-    final c = key.currentContext;
-    if (c != null) check(c);
-  }
-
-  /// Quiet check on app start; shows the dialog only when a newer version exists. [manual] also reports "up to date".
-  static Future<void> check(BuildContext context, {bool manual = false}) async {
-    if (!Platform.isAndroid || (_checked && !manual)) return;
-    _checked = true;
+  /// Plain request: no token is sent, so it works signed out and never signs anybody out.
+  /// Returns an error text, or null when the check itself worked.
+  Future<String?> refresh() async {
+    if (!Platform.isAndroid) return null;
     try {
-      final info = await Api.i.get('/app/update') as Map;
-      final latest = info['version'] as String?;
-      final current = (await PackageInfo.fromPlatform()).version;
-      if (!context.mounted) return;
-      if (latest != null && _newer(latest, current)) {
-        await showDialog(context: context, barrierDismissible: false, builder: (_) => _UpdateDialog(version: latest, notes: '${info['notes'] ?? ''}', size: (info['size'] as num?)?.toInt()));
-      } else if (manual) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('You have the latest version ($current).')));
-      }
-    } catch (e) {
-      if (manual && context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+      if (current.isEmpty) { final p = await PackageInfo.fromPlatform(); current = p.version; build = p.buildNumber; }
+      final r = await http.get(Uri.parse('${Api.base0}/app/update')).timeout(const Duration(seconds: 15));
+      if (r.statusCode != 200) return 'Could not check for updates right now.';
+      final j = jsonDecode(r.body) as Map;
+      final latest = j['version'] as String?;
+      available.value = latest != null && _newer(latest, current) ? UpdateInfo(latest, '${j['notes'] ?? ''}', (j['size'] as num?)?.toInt()) : null;
+      return null;
+    } catch (_) {
+      return 'Cannot reach the server. Check your internet connection.';
     }
   }
+
+  /// Opens the update dialog for the newest version (does nothing if one is already open).
+  Future<void> showDialogNow(BuildContext context) async {
+    final u = available.value;
+    if (u == null || _dialogOpen) return;
+    _dialogOpen = true;
+    try { await showDialog(context: context, barrierDismissible: false, builder: (_) => _UpdateDialog(version: u.version, notes: u.notes, size: u.size)); }
+    finally { _dialogOpen = false; }
+  }
+
+  /// Button handler: checks now and tells the user what it found.
+  Future<void> checkManually(BuildContext context) async {
+    final m = ScaffoldMessenger.of(context);
+    m.showSnackBar(const SnackBar(content: Text('Checking for updates…'), duration: Duration(seconds: 2)));
+    final err = await refresh();
+    if (!context.mounted) return;
+    m.hideCurrentSnackBar();
+    if (err != null) { m.showSnackBar(SnackBar(content: Text(err))); return; }
+    if (available.value == null) { m.showSnackBar(SnackBar(content: Text('You have the latest version ($label).'))); return; }
+    await showDialogNow(context);
+  }
+}
+
+/// Bar shown at the top of EVERY screen while a newer version exists.
+class UpdateBanner extends StatelessWidget {
+  const UpdateBanner({super.key, required this.onTap});
+  final VoidCallback onTap;
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<UpdateInfo?>(
+        valueListenable: Updater.i.available,
+        builder: (context, u, _) => u == null ? const SizedBox.shrink() : Material(
+          color: C.brand,
+          child: InkWell(
+            onTap: onTap,
+            child: SafeArea(
+              bottom: false,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+                child: Row(children: [
+                  const Icon(Icons.system_update, color: Colors.white, size: 20), const SizedBox(width: 10),
+                  Expanded(child: Text('Update available: ${u.version} (you have ${Updater.i.current})', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 13))),
+                  const Text('UPDATE', style: TextStyle(color: C.accent, fontWeight: FontWeight.w800, fontSize: 13)),
+                ]),
+              ),
+            ),
+          ),
+        ),
+      );
+}
+
+/// "Version 1.0.4 · Check for updates" line for the sign-in screen (people can update before they can sign in).
+class VersionLine extends StatelessWidget {
+  const VersionLine({super.key});
+  @override
+  Widget build(BuildContext context) => FutureBuilder<PackageInfo>(
+        future: PackageInfo.fromPlatform(),
+        builder: (context, snap) => Column(mainAxisSize: MainAxisSize.min, children: [
+          Text('Version ${snap.data == null ? '' : '${snap.data!.version} (build ${snap.data!.buildNumber})'}', style: const TextStyle(color: C.muted, fontSize: 12)),
+          TextButton.icon(
+            onPressed: () => Updater.i.checkManually(context),
+            icon: const Icon(Icons.system_update, size: 16), label: const Text('Check for updates'),
+            style: TextButton.styleFrom(visualDensity: VisualDensity.compact, textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+          ),
+        ]),
+      );
 }
 
 class _UpdateDialog extends StatefulWidget {
