@@ -9,7 +9,7 @@ import { localParts } from './util';
  *   ERP_DB_HOST, ERP_DB_PORT (3306), ERP_DB_NAME, ERP_DB_USER, ERP_DB_PASSWORD, ERP_DB_TABLE
  *   ERP_DB_SSL=true            use TLS to the database
  *   ERP_DATETIME_TZ=UTC        time zone for first_in_time / last_out_time (UTC or an IANA name, e.g. Asia/Kolkata)
- *   ERP_SYNC_CUTOFF_HOUR=3     a day is sent after this local hour of the next morning (time to fix missing punch-outs)
+ *   ERP_SYNC_CUTOFF_HOUR=0     a day is sent after this local hour of the next morning (0 = right after midnight; raise it to leave time to fix missing punch-outs)
  *   ERP_SYNC_DAYS=31           how many closed days back are checked for changes
  *
  * Only CLOSED days are sent. A changed row is sent again with a higher version and updates the ERP row; an unchanged row is never re-sent.
@@ -63,7 +63,7 @@ const shiftDate = (d: string, days: number) => new Date(new Date(d + 'T00:00:00Z
 /** Latest day that is closed: yesterday once the cut-off hour has passed, otherwise the day before. */
 export function closedThrough(now: Date, tz: string) {
   const lp = localParts(now, tz);
-  const cutoff = Number(process.env.ERP_SYNC_CUTOFF_HOUR ?? 3);
+  const cutoff = Number(process.env.ERP_SYNC_CUTOFF_HOUR ?? 0);
   return lp.minutes >= cutoff * 60 ? shiftDate(lp.date, -1) : shiftDate(lp.date, -2);
 }
 

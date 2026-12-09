@@ -397,9 +397,12 @@ async function call(method: string, path: string, body?: any, token?: string) {
     await prisma.leaveRequest.create({ data: { employeeId: e3.id, fromDate: D1, toDate: D1, type: 'CASUAL', days: 1, reason: 'Family function', status: 'APPROVED' } });
     await prisma.leaveRequest.create({ data: { employeeId: e1.id, fromDate: D1, toDate: D1, type: 'OTHER', days: 1, reason: 'still pending, never sent', status: 'PENDING' } });
 
-    const now = new Date('2032-05-05T10:00:00Z'); // 15:30 on 5 May in Kolkata: past the 03:00 cut-off, so D1 and D2 are closed
+    const now = new Date('2032-05-05T10:00:00Z'); // 15:30 on 5 May in Kolkata: D1 and D2 are closed
     assert.equal(sync.closedThrough(now, 'Asia/Kolkata'), D2);
-    assert.equal(sync.closedThrough(new Date('2032-05-04T21:00:00Z'), 'Asia/Kolkata'), D1, 'at 02:30 the cut-off has not passed: yesterday is still open');
+    assert.equal(sync.closedThrough(new Date('2032-05-04T21:00:00Z'), 'Asia/Kolkata'), D2, 'default: a day is closed right after midnight (the nightly job runs at 00:10)');
+    process.env.ERP_SYNC_CUTOFF_HOUR = '3';
+    assert.equal(sync.closedThrough(new Date('2032-05-04T21:00:00Z'), 'Asia/Kolkata'), D1, 'with a 03:00 cut-off, at 02:30 yesterday is still open');
+    delete process.env.ERP_SYNC_CUTOFF_HOUR;
     const mine = (r: any) => table.filter(x => [e1.id, e2.id, e3.id, bad.id].includes(Object.keys({})[0] as any) || true).length; void mine;
 
     const r1 = await sync.syncClosedDays({ now, ex: fake });

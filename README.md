@@ -29,8 +29,8 @@ Use HTTPS in production (cleartext is enabled only for development).
 The ERP must allow this server's IP address. If the ERP is unreachable nobody can sign in (there is no backup account).
 
 ## Copying attendance into the ERP's MySQL table
-Attendance is always saved first in this app's MongoDB (`Attendance`). If `ERP_DB_HOST` is set, a job (every 30 min by default, change with `ERP_SYNC_CRON`, or `POST /api/owner/erp-sync/run`)
-copies each **finished** day (after 03:00 org time) into the ERP table `ERP_DB_TABLE`, one row per employee per day. Changed days are updated
+Attendance is always saved first in this app's MongoDB (`Attendance`). If `ERP_DB_HOST` is set, a job (once a night at 00:10 organisation time by default, change with `ERP_SYNC_CRON`, or `POST /api/owner/erp-sync/run`)
+copies each **finished** day (yesterday and earlier, at 00:10 org time) into the ERP table `ERP_DB_TABLE`, one row per employee per day. Changed days are updated
 (version number), failed rows are retried (max 10 attempts); `GET /api/owner/erp-sync` shows the status. The ERP employee id must be numeric.
 Set `ERP_DB_HOST/PORT/NAME/USER/PASSWORD/TABLE` (and `ERP_DB_SSL=true`, `ERP_DATETIME_TZ`) in the server environment.
 

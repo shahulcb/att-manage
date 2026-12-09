@@ -120,10 +120,77 @@ class _OwnerSettingsState extends State<OwnerSettings> {
       ],
       _h('Holidays'),
       _t('holidays', 'Holiday dates (YYYY-MM-DD, comma separated)', lines: 2),
+      _h('ERP attendance copy'),
+      const ErpSyncCard(),
       const SizedBox(height: 20),
       ActionButton(label: 'Save settings', icon: Icons.check_rounded, onPressed: save, loading: saving, dark: true),
       const SizedBox(height: 14),
       Center(child: Text('App version ${Updater.i.label}', style: const TextStyle(color: C.muted, fontSize: 12))),
     ]);
+  }
+}
+
+/// Shows the copy of finished days into the ERP's attendance table, and a "Sync now" button.
+class ErpSyncCard extends StatefulWidget {
+  const ErpSyncCard({super.key});
+  @override
+  State<ErpSyncCard> createState() => _ErpSyncCardState();
+}
+
+class _ErpSyncCardState extends State<ErpSyncCard> {
+  Map? st;
+  String? error;
+  bool running = false;
+
+  @override
+  void initState() { super.initState(); load(); }
+
+  Future<void> load() async {
+    try { st = await Api.i.get('/owner/erp-sync'); error = null; } on ApiError catch (e) { error = e.message; } catch (e) { error = '$e'; }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> run() async {
+    setState(() => running = true);
+    try {
+      final r = await Api.i.post('/owner/erp-sync/run') as Map;
+      if (!mounted) return;
+      if (r['error'] != null) { toast(context, '${r['error']}', error: true); }
+      else { toast(context, r['sent'] == 0 && r['failed'] == 0 ? 'Nothing new to send' : 'Sent ${r['sent']} day(s)${r['failed'] > 0 ? ', ${r['failed']} failed' : ''}'); }
+      await load();
+    } on ApiError catch (e) { if (mounted) toast(context, e.message, error: true); }
+    catch (e) { if (mounted) toast(context, '$e', error: true); }
+    if (mounted) setState(() => running = false);
+  }
+
+  String _when(String? iso) => iso == null ? 'never' : DateTime.parse(iso).toLocal().toString().substring(0, 16);
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = st?['enabled'] == true;
+    final last = st?['lastRun'] as Map?;
+    final failed = (st?['failedRows'] as List?) ?? const [];
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(22), boxShadow: [BoxShadow(color: C.ink.withValues(alpha: 0.05), blurRadius: 14, offset: const Offset(0, 5))]),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        if (error != null) Text(error!, style: const TextStyle(color: C.danger))
+        else if (st == null) const Text('Loading…', style: TextStyle(color: C.muted))
+        else ...[
+          Text(enabled ? 'On: finished days go to the ERP every night at 00:10.' : 'Off: the server has no ERP database configured.', style: const TextStyle(fontWeight: FontWeight.w700)),
+          const SizedBox(height: 6),
+          Text(last == null ? 'Not run since the server started.' : 'Last run ${_when(last['at'])}: sent ${last['sent']}, failed ${last['failed']}${last['closedThrough'] != null ? ', days up to ${last['closedThrough']}' : ''}', style: const TextStyle(color: C.muted, fontSize: 12)),
+          if (last?['error'] != null) Padding(padding: const EdgeInsets.only(top: 6), child: Text('${last!['error']}', style: const TextStyle(color: C.danger, fontSize: 12))),
+          if (failed.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            const Text('Rows that could not be sent', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
+            for (final f in failed.take(5)) Padding(padding: const EdgeInsets.only(top: 4), child: Text('${f['date']} · ${f['employee']?['name'] ?? ''}: ${f['erpSyncError'] ?? 'error'}', style: const TextStyle(color: C.muted, fontSize: 12))),
+            if (failed.length > 5) Text('and ${failed.length - 5} more', style: const TextStyle(color: C.muted, fontSize: 12)),
+          ],
+        ],
+        const SizedBox(height: 14),
+        ActionButton(label: 'Sync now', icon: Icons.sync_rounded, onPressed: enabled ? run : null, loading: running),
+      ]),
+    );
   }
 }
