@@ -5,3 +5,6 @@ node_modules/
 *.apk
 backend/dist/
 backend/prisma/*.db*
+*.jks
+*.keystore
+**/key.properties

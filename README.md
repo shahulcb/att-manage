@@ -32,6 +32,12 @@ Set `ERP_BASE_URL` and `ERP_API_KEY` on the server to sign users in through the 
 The ERP must allow this server's IP address. While the ERP is on, local employee accounts are disabled; the local `owner` account stays as a backup,
 so give it a strong password. With `ERP_BASE_URL` empty, local accounts in the `User` collection are used.
 
+## Copying attendance into the ERP's MySQL table
+Attendance is always saved first in this app's MongoDB (`Attendance`). If `ERP_DB_HOST` is set, a job (every 30 min, or `POST /api/owner/erp-sync/run`)
+copies each **finished** day (after 03:00 org time) into the ERP table `ERP_DB_TABLE`, one row per employee per day. Changed days are updated
+(version number), failed rows are retried (max 10 attempts); `GET /api/owner/erp-sync` shows the status. The ERP employee id must be numeric.
+Set `ERP_DB_HOST/PORT/NAME/USER/PASSWORD/TABLE` (and `ERP_DB_SSL=true`, `ERP_DATETIME_TZ`) in the server environment.
+
 ## Rules implemented
 - One office location + radius (default 100 m, adjustable); GPS verified on the server too
 - Mock GPS blocked; weak GPS (> max error) asks to retry

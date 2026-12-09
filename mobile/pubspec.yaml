@@ -46,6 +46,8 @@ dependencies:
   intl: ^0.20.3
   google_fonts: ^8.2.1
   flutter_animate: ^4.5.2
+  package_info_plus: ^10.2.2
+  open_filex: ^5.0.0
 
 dev_dependencies:
   flutter_test:

@@ -6,7 +6,9 @@ import { requireRole, sign, uid, Claims } from './auth';
 import { HttpError, wrap, localParts, hhmm } from './util';
 import { erpEnabled, erpLogin, checkLoginAllowed, recordLoginFail, clearLoginFails } from './erp';
 import { createErpSession } from './erpSession';
+import { erpDbEnabled, syncClosedDays, failedRows } from './erpAttendance';
 import { processPunch, markAbsentees, leaveOn, eachDate, applyLeaveRows } from './punch';
+import { updateInfo, streamApk } from './appUpdate';
 import { issueChallenge } from './challenge';
 import { state as localOwnerState } from './bootstrap';
 import { bestScore, bestOther, validEmbedding, invalidateFaces } from './faceIndex';
@@ -18,6 +20,10 @@ const owner = requireRole('owner'), emp = requireRole('employee');
 
 const publicEmp = (e: any) => ({ id: e.id, externalId: e.externalId, name: e.name, email: e.email, phone: e.phone, employeeCode: e.employeeCode, userType: e.userType || 'employee', department: e.department, active: e.active, faceStatus: e.faceStatus, faceNote: e.faceNote });
 const publicCfg = (s: any) => ({ leaveQuotaEnabled: s.leaveQuotaEnabled, leaveYearStartMonth: s.leaveYearStartMonth, lunchStart: s.lunchStart, lunchEnd: s.lunchEnd, lunchMinutes: s.lunchMinutes, orgName: s.orgName, officeLat: s.officeLat, officeLng: s.officeLng, radiusM: s.radiusM, workStart: s.workStart, workEnd: s.workEnd, graceMinutes: s.graceMinutes, workDays: s.workDays, timezone: s.timezone, maxAccuracyM: s.maxAccuracyM });
+
+// ---------- app updates (public: the app checks before sign-in) ----------
+router.get('/app/update', wrap(async (_req, res) => { res.json(await updateInfo()); }));
+router.get('/app/update/apk', wrap(async (_req, res) => { await streamApk(res); }));
 
 // ---------- auth ----------
 // ERP configured (ERP_BASE_URL): the ERP checks every password. Only the local backup owner is checked here.
@@ -378,6 +384,16 @@ router.get('/owner/employees/:id/leave-balance', owner, wrap(async (req, res) =>
   const s = await getSettings();
   const sy = leaveYearOf(localParts(new Date(), s.timezone).date, s.leaveYearStartMonth);
   res.json({ quotaEnabled: s.leaveQuotaEnabled, year: leaveYearLabel(sy, s.leaveYearStartMonth), balances: await allBalances(s, String(req.params.id), sy) });
+}));
+
+// status of the copy of attendance into the main ERP, and a "run now" button
+router.get('/owner/erp-sync', owner, wrap(async (_req, res) => {
+  const { lastRun } = await import('./erpAttendance');
+  res.json({ enabled: erpDbEnabled(), lastRun, failedRows: await failedRows() });
+}));
+router.post('/owner/erp-sync/run', owner, wrap(async (_req, res) => {
+  if (!erpDbEnabled()) throw new HttpError(409, 'ERP_DB_OFF', 'The ERP attendance sync is not configured on this server.');
+  res.json(await syncClosedDays({ force: true }));
 }));
 
 router.get('/owner/face-attempts', owner, wrap(async (req, res) => {

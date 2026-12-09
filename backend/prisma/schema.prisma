@@ -103,6 +103,12 @@ model Attendance {
   outScore      Float?
   manual        Boolean   @default(false)
   note          String    @default("")
+  // main ERP copy (see erpAttendance.ts). All optional so older rows keep reading.
+  erpSyncedHash    String?    // fingerprint of what was last sent
+  erpSyncedVersion Int?       // version number last sent (rises with each change)
+  erpSyncedAt      DateTime?
+  erpSyncError     String?    // last error for this row
+  erpSyncAttempts  Int?       // failed tries since the last change
   @@unique([employeeId, date])
   @@index([date])
 }

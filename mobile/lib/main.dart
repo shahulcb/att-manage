@@ -6,6 +6,7 @@ import 'screens/welcome.dart';
 import 'screens/employee_shell.dart';
 import 'screens/owner_shell.dart';
 import 'theme.dart';
+import 'updater.dart';
 
 final navKey = GlobalKey<NavigatorState>();
 
@@ -24,6 +25,8 @@ void main() async {
   // a rejected/expired session sends the user to the login screen from anywhere in the app
   Api.i.onUnauthorized = (msg) => navKey.currentState?.pushAndRemoveUntil(fadeRoute(LoginScreen(message: msg)), (_) => false);
   runApp(const AttendanceApp());
+  // look for a newer app version shortly after start (quiet if none)
+  Future.delayed(const Duration(seconds: 3), () => Updater.checkOnStart(navKey));
 }
 
 class AttendanceApp extends StatelessWidget {

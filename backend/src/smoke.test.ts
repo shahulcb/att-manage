@@ -2,6 +2,7 @@ import './env';
 import assert from 'node:assert/strict';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 
+
 const unit = (v: number[]) => { const n = Math.sqrt(v.reduce((a, x) => a + x * x, 0)); return v.map(x => x / n); };
 const emb = (seed: number) => unit(Array.from({ length: 192 }, (_, i) => Math.sin(i * seed + seed)));
 const mix = (a: number[], b: number[], w: number) => unit(a.map((x, i) => x + w * b[i])); // vector at a known distance from a
@@ -28,6 +29,8 @@ async function call(method: string, path: string, body?: any, token?: string) {
   const { app } = await import('./index');
   const { prisma } = await import('./db');
   const { ensureOwner } = await import('./bootstrap');
+  // tests must never depend on (or call) the real ERP settings in .env (Prisma loads .env itself on import)
+  for (const k of Object.keys(process.env)) if (k.startsWith('ERP_')) delete process.env[k];
   await ensureOwner();
   const srv = app.listen(0); base = `http://localhost:${(srv.address() as any).port}/api`;
 
@@ -386,6 +389,90 @@ async function call(method: string, path: string, body?: any, token?: string) {
 
   const csv = await call('GET', `/owner/report/export.csv?month=${new Date().toISOString().slice(0, 7)}`, undefined, ot);
   assert.equal(csv.status, 200);
+  // ---- daily attendance copied into the ERP's MySQL table (stand-in table that mimics the statements used) ----
+  {
+    const sync = await import('./erpAttendance');
+    process.env.ERP_DB_TABLE = 'attendance_report';
+    const table: any[] = []; let nextId = 1, writes = 0, down = false;
+    const fake = {
+      async execute(sql: string, p: any[]): Promise<[any]> {
+        if (down) throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+        assert.ok(sql.includes('`attendance_report`'), 'only the configured table is used');
+        if (sql.startsWith('SELECT')) return [table.filter(r => r.source === p[0] && r.source_record_id === p[1]).map(r => ({ id: r.id, version: r.version }))];
+        writes++;
+        if (sql.startsWith('INSERT')) { const [employee_ref, report_date, status, first_in_time, last_out_time, worked_minutes, late_minutes, early_exit_minutes, leave_type, leave_reason, leave_duration, source_record_id, version] = p; table.push({ id: nextId++, employee_ref, report_date, status, first_in_time, last_out_time, worked_minutes, late_minutes, early_exit_minutes, leave_type, leave_reason, leave_duration, source: 'FACE_APP', source_record_id, version }); }
+        else { const row = table.find(r => r.id === p[p.length - 1])!; Object.assign(row, { employee_ref: p[0], report_date: p[1], status: p[2], first_in_time: p[3], last_out_time: p[4], worked_minutes: p[5], late_minutes: p[6], early_exit_minutes: p[7], leave_type: p[8], leave_reason: p[9], leave_duration: p[10], version: p[11] }); }
+        return [{ affectedRows: 1 }];
+      },
+    };
+    const mk = (ref: string, name: string) => prisma.employee.create({ data: { externalId: ref, name } });
+    const e1 = await mk('2001', 'Sync One'), e2 = await mk('2002', 'Sync Two'), e3 = await mk('2003', 'Sync Three'), bad = await mk('EMP-X', 'Not Numeric');
+    const D1 = '2032-05-03', D2 = '2032-05-04', D3 = '2032-05-05';       // D1, D2 closed; D3 is "today"
+    const at = (employeeId: string, date: string, data: any = {}) => prisma.attendance.create({ data: { employeeId, date, ...data } });
+    const worked = await at(e1.id, D1, { status: 'LATE', punchIn: new Date('2032-05-03T04:10:00Z'), punchOut: new Date('2032-05-03T12:30:00Z'), lateMinutes: 20, earlyMinutes: 15, workedMinutes: 440 });
+    await at(e1.id, D2, { status: 'ABSENT', note: 'Auto: no punch in' });
+    const halfDay = await at(e2.id, D1, { status: 'PRESENT', punchIn: new Date('2032-05-03T08:00:00Z'), halfLeave: 'FIRST', workedMinutes: 240 });
+    const fullLeave = await at(e3.id, D1, { status: 'LEAVE', note: 'Approved leave' });
+    await at(e3.id, D3, { status: 'PRESENT', punchIn: new Date('2032-05-05T03:30:00Z') });
+    await at(bad.id, D1, { status: 'PRESENT', punchIn: new Date('2032-05-03T03:30:00Z') });
+    await prisma.leaveRequest.create({ data: { employeeId: e2.id, fromDate: D1, toDate: D1, type: 'SICK', halfDay: true, halfSession: 'FIRST', days: 0.5, reason: 'Doctor, morning', status: 'APPROVED' } });
+    await prisma.leaveRequest.create({ data: { employeeId: e3.id, fromDate: D1, toDate: D1, type: 'CASUAL', days: 1, reason: 'Family function', status: 'APPROVED' } });
+    await prisma.leaveRequest.create({ data: { employeeId: e1.id, fromDate: D1, toDate: D1, type: 'OTHER', days: 1, reason: 'still pending, never sent', status: 'PENDING' } });
+
+    const now = new Date('2032-05-05T10:00:00Z'); // 15:30 on 5 May in Kolkata: past the 03:00 cut-off, so D1 and D2 are closed
+    assert.equal(sync.closedThrough(now, 'Asia/Kolkata'), D2);
+    assert.equal(sync.closedThrough(new Date('2032-05-04T21:00:00Z'), 'Asia/Kolkata'), D1, 'at 02:30 the cut-off has not passed: yesterday is still open');
+    const mine = (r: any) => table.filter(x => [e1.id, e2.id, e3.id, bad.id].includes(Object.keys({})[0] as any) || true).length; void mine;
+
+    const r1 = await sync.syncClosedDays({ now, ex: fake });
+    assert.equal(r1.error, undefined, JSON.stringify(r1));
+    const row = (id: string) => table.find(x => x.source_record_id === id);
+    assert.equal(row(worked.id).status, 'LATE'); assert.equal(row(worked.id).employee_ref, '2001');
+    assert.equal(row(worked.id).first_in_time, '2032-05-03 04:10:00', 'UTC by default'); assert.equal(row(worked.id).last_out_time, '2032-05-03 12:30:00');
+    assert.deepEqual([row(worked.id).worked_minutes, row(worked.id).late_minutes, row(worked.id).early_exit_minutes], [440, 20, 15]);
+    assert.equal(row(worked.id).leave_type, null, 'a pending leave is never sent');
+    assert.deepEqual([row(halfDay.id).leave_type, row(halfDay.id).leave_duration, row(halfDay.id).leave_reason, row(halfDay.id).status], ['SICK', 'FIRST_HALF', 'Doctor, morning', 'PRESENT']);
+    assert.deepEqual([row(fullLeave.id).status, row(fullLeave.id).leave_type, row(fullLeave.id).leave_duration, row(fullLeave.id).first_in_time], ['LEAVE', 'CASUAL', 'FULL_DAY', null]);
+    assert.equal(table.filter(x => x.report_date === D3).length, 0, 'the open day is not sent');
+    assert.equal(table.filter(x => x.employee_ref === 'EMP-X').length, 0);
+    const badRow = await prisma.attendance.findFirstOrThrow({ where: { employeeId: bad.id } });
+    assert.match(badRow.erpSyncError ?? '', /not a number/); assert.equal(badRow.erpSyncAttempts, 1);
+    assert.ok(r1.failed >= 1 && r1.sent >= 4);
+
+    // nothing changed: nothing is written, versions stay
+    const before = writes;
+    await sync.syncClosedDays({ now, ex: fake });
+    assert.equal(writes, before - 0 + 0, 'an unchanged row is never re-sent'); assert.equal(row(worked.id).version, 1);
+
+    // an administrator corrects the day: the ERP row is updated with version 2, not duplicated
+    await prisma.attendance.update({ where: { id: worked.id }, data: { punchOut: new Date('2032-05-03T13:30:00Z'), workedMinutes: 500, earlyMinutes: 0, manual: true } });
+    const rows0 = table.length;
+    await sync.syncClosedDays({ now, ex: fake });
+    assert.equal(table.length, rows0, 'no duplicate row'); assert.equal(row(worked.id).version, 2); assert.equal(row(worked.id).worked_minutes, 500); assert.equal(row(worked.id).last_out_time, '2032-05-03 13:30:00');
+
+    // the ERP database is down: the run stops, rows are not blamed, and it recovers on its own
+    await prisma.attendance.update({ where: { id: halfDay.id }, data: { workedMinutes: 250 } });
+    down = true;
+    const rDown = await sync.syncClosedDays({ now, ex: fake });
+    assert.match(rDown.error ?? '', /not usable/);
+    assert.equal((await prisma.attendance.findUniqueOrThrow({ where: { id: halfDay.id } })).erpSyncAttempts ?? 0, 0, 'an outage does not count as a failed attempt');
+    down = false;
+    await sync.syncClosedDays({ now, ex: fake });
+    assert.equal(row(halfDay.id).worked_minutes, 250);
+
+    // time zone of the DATETIME columns is configurable
+    assert.equal(sync.mysqlDateTime(new Date('2032-05-03T04:10:00Z'), 'Asia/Kolkata'), '2032-05-03 09:40:00');
+    // the table name is checked, never concatenated blindly
+    process.env.ERP_DB_TABLE = 'x`; DROP TABLE y; --';
+    assert.match((await sync.syncClosedDays({ now, ex: fake })).error ?? '', /ERP_DB_TABLE/);
+    delete process.env.ERP_DB_TABLE;
+    // owner endpoints
+    assert.equal((await call('GET', '/owner/erp-sync', undefined, ot)).json.enabled, false, 'off when ERP_DB_HOST is not set');
+    assert.equal((await call('POST', '/owner/erp-sync/run', {}, ot)).json.code, 'ERP_DB_OFF');
+    assert.ok(((await call('GET', '/owner/erp-sync', undefined, ot)).json.failedRows as any[]).some(x => x.employee.externalId === 'EMP-X'));
+    for (const id of [e1.id, e2.id, e3.id, bad.id]) await prisma.employee.update({ where: { id }, data: { active: false } });
+  }
+
   // ---- production start: never crashes, never leaves owner/owner123 open ----
   const { ensureOwner: boot2 } = await import('./bootstrap');
   const oldEnv = process.env.NODE_ENV, oldPw = process.env.OWNER_PASSWORD;

@@ -20,6 +20,22 @@ services:
         sync: false
       - key: ERP_API_KEY     # secret from the ERP team
         sync: false
+      - key: ERP_DB_HOST     # ERP MySQL server (empty = attendance stays only in this app's database)
+        sync: false
+      - key: ERP_DB_PORT
+        value: "3306"
+      - key: ERP_DB_NAME
+        sync: false
+      - key: ERP_DB_USER
+        sync: false
+      - key: ERP_DB_PASSWORD
+        sync: false
+      - key: ERP_DB_TABLE    # the ERP attendance table to insert into
+        sync: false
+      - key: GITHUB_REPO     # owner/repo whose latest Release holds the APK (in-app update)
+        sync: false
+      - key: GITHUB_TOKEN    # only if the repo is private (read-only Contents)
+        sync: false
       - key: OWNER_USERNAME
         value: owner
       - key: OWNER_PASSWORD  # strong password (10+ chars) for the local break-glass owner

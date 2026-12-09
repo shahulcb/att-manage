@@ -2,9 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:geolocator/geolocator.dart';
 import '../api.dart';
+import '../main.dart' show navKey;
 import '../face/scan_screen.dart';
 import '../punch_service.dart';
 import '../theme.dart';
+import '../updater.dart';
 import '../widgets/ui.dart';
 
 class EmployeeHome extends StatefulWidget {
@@ -141,6 +143,8 @@ class _EmployeeHomeState extends State<EmployeeHome> with WidgetsBindingObserver
         Chip(label: Text(me!['faceStatus'] == 'REGISTERED' ? 'Face verified' : me!['faceStatus'] == 'PENDING' ? 'Face pending approval' : 'Face not registered'), backgroundColor: C.accentSoft, side: BorderSide.none),
         const SizedBox(height: 14),
         if (me!['faceStatus'] == 'REGISTERED' && me!['faceResetPending'] != true) OutlinedButton.icon(onPressed: () { Navigator.pop(context); _offerFaceReset(); }, icon: const Icon(Icons.face), label: const Text('My face changed: request reset')),
+        const SizedBox(height: 10),
+        OutlinedButton.icon(onPressed: () { final c = context; Navigator.pop(c); Updater.check(navKey.currentContext ?? c, manual: true); }, icon: const Icon(Icons.system_update), label: const Text('Check for updates')),
         const SizedBox(height: 10),
         FilledButton.icon(onPressed: () async { Navigator.pop(context); if (await confirm(context, 'Sign out', 'Do you want to sign out?', yes: 'Sign out')) widget.onLogout(); }, icon: const Icon(Icons.logout), label: const Text('Sign out')),
       ]),
