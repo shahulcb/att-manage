@@ -483,8 +483,8 @@ async function call(method: string, path: string, body?: any, token?: string) {
       const url = String(u);
       if (!url.startsWith('https://api.github.com/')) return realFetch(u, init);
       if (url.includes('/releases?')) return new Response(JSON.stringify([rel('v1.0.1', 1), rel('v1.0.3', 3), rel('v1.0.2', 2, { draft: true }), rel('v1.0.0', 4, { assets: [] }), rel('v0.9.0', 5)]), { status: 200 });
-      if (url.endsWith('/releases/assets/3')) return new Response('APK3', { status: 200 });
-      if (url.endsWith('/releases/assets/1')) return new Response('APK1', { status: 200 });
+      if (url.endsWith('/releases/assets/3')) return new Response(null, { status: 302, headers: { location: 'https://files.example/apk3' } });
+      if (url.endsWith('/releases/assets/1')) return new Response(null, { status: 302, headers: { location: 'https://files.example/apk1' } });
       return new Response('{}', { status: 404 });
     }) as any;
     try {
@@ -493,9 +493,9 @@ async function call(method: string, path: string, body?: any, token?: string) {
       assert.ok(page.includes('Version 1.0.3') && page.includes('Version 1.0.1') && !page.includes('Version 0.9.0') && !page.includes('Version 1.0.2') && !page.includes('Version 1.0.0'), 'two newest APK releases, no drafts / no-APK');
       assert.ok(page.indexOf('1.0.3') < page.indexOf('Version 1.0.1'), 'newest first');
       assert.ok(!page.includes('<b>fix</b>') && page.includes('&lt;b&gt;fix&lt;/b&gt;') && !page.includes('Full Changelog'), 'notes are escaped and tidied');
-      const a = await fetch(base + '/app/update/apk?v=1.0.1');
-      assert.equal(await a.text(), 'APK1'); assert.equal(a.headers.get('content-type'), 'application/vnd.android.package-archive');
-      assert.equal(await (await fetch(base + '/app/update/apk')).text(), 'APK3', 'default is the newest');
+      const a = await realFetch(base + '/app/update/apk?v=1.0.1', { redirect: 'manual' });
+      assert.equal(a.status, 302); assert.equal(a.headers.get('location'), 'https://files.example/apk1');
+      assert.equal((await realFetch(base + '/app/update/apk', { redirect: 'manual' })).headers.get('location'), 'https://files.example/apk3', 'default is the newest');
       assert.equal((await call('GET', '/app/update/apk?v=0.9.0')).json.code, 'NO_UPDATE', 'only the listed versions can be downloaded');
       assert.equal((await call('GET', '/app/update/apk?v=../../x')).status, 404);
     } finally { globalThis.fetch = realFetch; delete process.env.GITHUB_REPO; }

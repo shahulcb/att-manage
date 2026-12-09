@@ -5,7 +5,6 @@
  *   GITHUB_REPO   e.g. owner/repo   (empty = updates off)
  *   GITHUB_TOKEN  only for a private repository (read-only "Contents" permission)
  */
-import { Readable } from 'node:stream';
 import type { Response } from 'express';
 import { HttpError } from './util';
 
@@ -14,10 +13,10 @@ let cache: { at: number; list: Release[] } | null = null;
 
 export const updatesEnabled = () => /^[\w.-]+\/[\w.-]+$/.test(process.env.GITHUB_REPO?.trim() ?? '');
 
-const gh = (path: string, accept = 'application/vnd.github+json') => {
+const gh = (path: string, accept = 'application/vnd.github+json', redirect: 'follow' | 'manual' = 'follow') => {
   const headers: Record<string, string> = { Accept: accept, 'User-Agent': 'attendance-server', 'X-GitHub-Api-Version': '2022-11-28' };
   if (process.env.GITHUB_TOKEN?.trim()) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN.trim()}`;
-  return fetch(`https://api.github.com/repos/${process.env.GITHUB_REPO!.trim()}${path}`, { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) });
+  return fetch(`https://api.github.com/repos/${process.env.GITHUB_REPO!.trim()}${path}`, { headers, redirect, signal: AbortSignal.timeout(20000) });
 };
 
 /** Newest releases that carry an APK (newest first, at most 2). */
@@ -45,17 +44,19 @@ export async function updateInfo() {
   return l ? { version: l.version, notes: l.notes, size: l.size } : { version: null };
 }
 
-/** Streams the APK of [version] (default: newest). Only versions listed by releases() can be fetched. */
+/** Sends the phone to GitHub's short-lived signed download link for [version] (default: newest). Only listed versions work. */
 export async function streamApk(res: Response, version?: string) {
   const list = await releases();
   const l = version ? list.find(x => x.version === version) : list[0];
   if (!l) throw new HttpError(404, 'NO_UPDATE', 'That version is not available.');
-  const r = await gh(`/releases/assets/${l.assetId}`, 'application/octet-stream');
-  if (!r.ok || !r.body) throw new HttpError(502, 'UPDATE_DOWNLOAD_FAILED', 'Could not download the update right now.');
-  res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-  res.setHeader('Content-Disposition', `attachment; filename="${l.name}"`);
-  res.setHeader('Content-Length', String(l.size));
-  Readable.fromWeb(r.body as any).pipe(res);
+  // the server never carries the 50 MB itself (no timeouts, no memory use); the token (if any) stays here
+  const r = await gh(`/releases/assets/${l.assetId}`, 'application/octet-stream', 'manual');
+  const to = r.headers.get('location');
+  if (r.status !== 302 || !to?.startsWith('https://')) {
+    console.error(`app download: GitHub answered ${r.status} for asset ${l.assetId}`);
+    throw new HttpError(502, 'UPDATE_DOWNLOAD_FAILED', 'Could not download the update right now.');
+  }
+  res.redirect(302, to);
 }
 
 const esc = (t: string) => t.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
