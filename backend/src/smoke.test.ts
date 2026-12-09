@@ -473,6 +473,34 @@ async function call(method: string, path: string, body?: any, token?: string) {
     for (const id of [e1.id, e2.id, e3.id, bad.id]) await prisma.employee.update({ where: { id }, data: { active: false } });
   }
 
+  // ---- app download page + in-app update (GitHub is faked) ----
+  {
+    assert.equal((await call('GET', '/app/update')).json.version, null, 'updates off without GITHUB_REPO');
+    process.env.GITHUB_REPO = 'acme/app';
+    const realFetch = globalThis.fetch;
+    const rel = (tag: string, id: number, extra: any = {}) => ({ tag_name: tag, published_at: '2032-01-0' + id + 'T00:00:00Z', body: '## What\'s new\n* <b>fix</b>\n**Full Changelog**: x', assets: [{ id, name: `attendance-${tag}.apk`, size: 4 }], ...extra });
+    globalThis.fetch = (async (u: any, init?: any) => {
+      const url = String(u);
+      if (!url.startsWith('https://api.github.com/')) return realFetch(u, init);
+      if (url.includes('/releases?')) return new Response(JSON.stringify([rel('v1.0.1', 1), rel('v1.0.3', 3), rel('v1.0.2', 2, { draft: true }), rel('v1.0.0', 4, { assets: [] }), rel('v0.9.0', 5)]), { status: 200 });
+      if (url.endsWith('/releases/assets/3')) return new Response('APK3', { status: 200 });
+      if (url.endsWith('/releases/assets/1')) return new Response('APK1', { status: 200 });
+      return new Response('{}', { status: 404 });
+    }) as any;
+    try {
+      assert.deepEqual((await call('GET', '/app/update')).json.version, '1.0.3', 'newest release is offered');
+      const page = await (await fetch(base.replace('/api', '') + '/download')).text();
+      assert.ok(page.includes('Version 1.0.3') && page.includes('Version 1.0.1') && !page.includes('Version 0.9.0') && !page.includes('Version 1.0.2') && !page.includes('Version 1.0.0'), 'two newest APK releases, no drafts / no-APK');
+      assert.ok(page.indexOf('1.0.3') < page.indexOf('Version 1.0.1'), 'newest first');
+      assert.ok(!page.includes('<b>fix</b>') && page.includes('&lt;b&gt;fix&lt;/b&gt;') && !page.includes('Full Changelog'), 'notes are escaped and tidied');
+      const a = await fetch(base + '/app/update/apk?v=1.0.1');
+      assert.equal(await a.text(), 'APK1'); assert.equal(a.headers.get('content-type'), 'application/vnd.android.package-archive');
+      assert.equal(await (await fetch(base + '/app/update/apk')).text(), 'APK3', 'default is the newest');
+      assert.equal((await call('GET', '/app/update/apk?v=0.9.0')).json.code, 'NO_UPDATE', 'only the listed versions can be downloaded');
+      assert.equal((await call('GET', '/app/update/apk?v=../../x')).status, 404);
+    } finally { globalThis.fetch = realFetch; delete process.env.GITHUB_REPO; }
+  }
+
   // ---- production start: never crashes, never leaves owner/owner123 open ----
   const { ensureOwner: boot2 } = await import('./bootstrap');
   const oldEnv = process.env.NODE_ENV, oldPw = process.env.OWNER_PASSWORD;

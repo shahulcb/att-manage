@@ -38,6 +38,10 @@ copies each **finished** day (after 03:00 org time) into the ERP table `ERP_DB_T
 (version number), failed rows are retried (max 10 attempts); `GET /api/owner/erp-sync` shows the status. The ERP employee id must be numeric.
 Set `ERP_DB_HOST/PORT/NAME/USER/PASSWORD/TABLE` (and `ERP_DB_SSL=true`, `ERP_DATETIME_TZ`) in the server environment.
 
+## App download page and in-app updates
+Push a tag `vX.Y.Z` (same as `version:` in `mobile/pubspec.yaml`) and the GitHub Action publishes a signed APK as a Release.
+With `GITHUB_REPO` (and `GITHUB_TOKEN` if private) set on the server, `/download` lists the two newest versions for users, and the app offers the update itself.
+
 ## Rules implemented
 - One office location + radius (default 100 m, adjustable); GPS verified on the server too
 - Mock GPS blocked; weak GPS (> max error) asks to retry

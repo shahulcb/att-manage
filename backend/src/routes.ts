@@ -8,7 +8,7 @@ import { erpEnabled, erpLogin, checkLoginAllowed, recordLoginFail, clearLoginFai
 import { createErpSession } from './erpSession';
 import { erpDbEnabled, syncClosedDays, failedRows } from './erpAttendance';
 import { processPunch, markAbsentees, leaveOn, eachDate, applyLeaveRows } from './punch';
-import { updateInfo, streamApk } from './appUpdate';
+import { updateInfo, streamApk, downloadPage } from './appUpdate';
 import { issueChallenge } from './challenge';
 import { state as localOwnerState } from './bootstrap';
 import { bestScore, bestOther, validEmbedding, invalidateFaces } from './faceIndex';
@@ -23,7 +23,7 @@ const publicCfg = (s: any) => ({ leaveQuotaEnabled: s.leaveQuotaEnabled, leaveYe
 
 // ---------- app updates (public: the app checks before sign-in) ----------
 router.get('/app/update', wrap(async (_req, res) => { res.json(await updateInfo()); }));
-router.get('/app/update/apk', wrap(async (_req, res) => { await streamApk(res); }));
+router.get('/app/update/apk', wrap(async (_req, res) => { await streamApk(res, typeof _req.query.v === 'string' ? _req.query.v : undefined); }));
 
 // ---------- auth ----------
 // ERP configured (ERP_BASE_URL): the ERP checks every password. Only the local backup owner is checked here.

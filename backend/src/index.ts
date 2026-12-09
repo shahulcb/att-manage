@@ -3,6 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import cron from 'node-cron';
 import { router } from './routes';
+import { downloadPage } from './appUpdate';
 import { errorHandler } from './util';
 import { ensureOwner } from './bootstrap';
 import { getSettings, prisma } from './db';
@@ -14,6 +15,7 @@ export const app = express();
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 app.get('/health', (_q, r) => { r.json({ ok: true }); });
+app.get('/download', async (_q, r) => { r.type('html').set('Cache-Control', 'no-cache').send(await downloadPage()); });
 app.use('/api', router);
 app.use(errorHandler);
 
