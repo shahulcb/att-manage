@@ -38,7 +38,7 @@ class AttendanceApp extends StatelessWidget {
         ? (Api.i.role == 'owner' ? const OwnerShell() : const EmployeeShell())
         : (seen ? const LoginScreen() : const WelcomeScreen());
     return MaterialApp(
-      title: 'Attendance', debugShowCheckedModeBanner: false, theme: buildTheme(), navigatorKey: navKey, home: home,
+      title: 'Akshaya', debugShowCheckedModeBanner: false, theme: buildTheme(), navigatorKey: navKey, home: home,
       // big system font sizes are respected up to a limit so layouts never break
       builder: (context, child) {
         final mq = MediaQuery.of(context);
